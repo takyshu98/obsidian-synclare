@@ -3,6 +3,7 @@ import { ApiClient } from './api-client.js';
 import { LocalIndex, type LocalIndexData, type LocalIndexEntry } from './local-index.js';
 import { DEFAULT_SETTINGS, SynclareSettingTab, type SynclareSettings } from './settings.js';
 import { UploadManager } from './sync/upload.js';
+import { WebSocketClient } from './sync/websocket-client.js';
 
 interface PluginData {
   settings: SynclareSettings;
@@ -17,6 +18,7 @@ export default class SynclarePlugin extends Plugin {
   private readonly pendingSelfWrites = new Set<string>();
 
   private uploadManager: UploadManager | null = null;
+  private webSocketClient: WebSocketClient | null = null;
 
   async onload(): Promise<void> {
     await this.loadPluginData();
@@ -27,11 +29,14 @@ export default class SynclarePlugin extends Plugin {
     if (Platform.isDesktopApp) {
       this.uploadManager = new UploadManager(this);
       this.uploadManager.register();
+
+      this.webSocketClient = new WebSocketClient(this);
+      this.webSocketClient.start();
     }
   }
 
   onunload(): void {
-    // WebSocket切断処理は M8 で追加する
+    this.webSocketClient?.stop();
   }
 
   async loadPluginData(): Promise<void> {
@@ -88,8 +93,35 @@ export default class SynclarePlugin extends Plugin {
     await this.savePluginData();
   }
 
+  /** サーバー側の削除をローカルVaultへ反映する（WebSocket受信・フルスキャン共通）。 */
+  async deleteLocalFile(path: string): Promise<void> {
+    this.pendingSelfWrites.add(path);
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (file instanceof TFile) {
+      await this.app.vault.delete(file);
+    }
+    this.localIndex.delete(path);
+    await this.savePluginData();
+  }
+
+  /** サーバー側のリネームをローカルVaultへ反映する（WebSocket受信時の他デバイスrename、M8）。 */
+  async renameLocalFile(oldPath: string, newPath: string): Promise<void> {
+    this.pendingSelfWrites.add(oldPath);
+    const file = this.app.vault.getAbstractFileByPath(oldPath);
+    if (file instanceof TFile) {
+      await this.app.vault.rename(file, newPath);
+    }
+    this.localIndex.rename(oldPath, newPath);
+    await this.savePluginData();
+  }
+
   /** conflict-copy作成時のトースト通知。実装は M10 で追加する。 */
   notifyConflict(_path: string): void {
     // TODO(M10): Notice APIでトースト表示する
+  }
+
+  /** 差分フルスキャン（5節step5・3.11節）。実装は M9 で追加する。 */
+  async runFullScan(): Promise<void> {
+    // TODO(M9): /sync/changes を使った差分スキャンを実行する
   }
 }

@@ -37,6 +37,15 @@ describe('LocalIndex', () => {
     expect(index.isEmpty()).toBe(true);
   });
 
+  it('findPathByFileId locates the path for a known fileId', () => {
+    const index = new LocalIndex({
+      'notes/a.md': { fileId: 'f1', versionId: 'v1', contentHash: 'h1' },
+      'notes/b.md': { fileId: 'f2', versionId: 'v2', contentHash: 'h2' },
+    });
+    expect(index.findPathByFileId('f2')).toBe('notes/b.md');
+    expect(index.findPathByFileId('unknown')).toBeUndefined();
+  });
+
   it('toJSON returns an independent snapshot', () => {
     const index = new LocalIndex();
     index.set('a.md', { fileId: 'f1', versionId: 'v1', contentHash: 'h1' });

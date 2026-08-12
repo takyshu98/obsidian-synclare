@@ -44,6 +44,14 @@ export class LocalIndex {
     return path in this.data;
   }
 
+  /** fileIdからpathを逆引きする。WebSocket受信時のリネーム検出に使う（M8）。 */
+  findPathByFileId(fileId: string): string | undefined {
+    for (const [path, entry] of Object.entries(this.data)) {
+      if (entry.fileId === fileId) return path;
+    }
+    return undefined;
+  }
+
   paths(): string[] {
     return Object.keys(this.data);
   }
