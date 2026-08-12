@@ -3,6 +3,7 @@ import {
   type BootstrapCompleteResponse,
   type BootstrapConflict,
   type BootstrapDownloadEntry,
+  type BootstrapMatchedEntry,
   type BootstrapStartResponse,
   type SyncChangeEntry,
   type SyncChangesResponse,
@@ -49,6 +50,7 @@ export const bootstrapBatchHandler: RouteHandler = async (request, env) => {
 
   const localOnly: string[] = [];
   const conflicts: BootstrapConflict[] = [];
+  const matched: BootstrapMatchedEntry[] = [];
 
   for (const entry of entries) {
     const file = fileByPath.get(entry.path);
@@ -65,13 +67,20 @@ export const bootstrapBatchHandler: RouteHandler = async (request, env) => {
         serverContentHash: version.contentHash,
         serverVersionId: file.currentVersionId,
       });
+    } else if (version) {
+      // hash一致 = 同期済み。クライアントがローカルインデックスを補完できるよう返す。
+      matched.push({
+        path: entry.path,
+        fileId: file.id,
+        versionId: version.id,
+        contentHash: version.contentHash,
+      });
     }
-    // hash一致 = 同期済みなので何もしない
   }
 
   await recordBootstrapSeenPaths(env.DB, { sessionId, vaultId: device.vaultId, paths });
 
-  const response: BootstrapBatchResponse = { localOnly, conflicts };
+  const response: BootstrapBatchResponse = { localOnly, conflicts, matched };
   return json(response);
 };
 
@@ -105,7 +114,7 @@ export const bootstrapCompleteHandler: RouteHandler = async (request, env) => {
 
   await clearBootstrapSession(env.DB, sessionId);
 
-  const response: BootstrapCompleteResponse = { toDownload };
+  const response: BootstrapCompleteResponse = { toDownload, serverTime: new Date().toISOString() };
   return json(response);
 };
 

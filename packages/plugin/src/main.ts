@@ -2,17 +2,22 @@ import { Platform, Plugin, TFile } from 'obsidian';
 import { ApiClient } from './api-client.js';
 import { LocalIndex, type LocalIndexData, type LocalIndexEntry } from './local-index.js';
 import { DEFAULT_SETTINGS, SynclareSettingTab, type SynclareSettings } from './settings.js';
+import { runBootstrap } from './sync/bootstrap.js';
+import { runFullScan } from './sync/full-scan.js';
 import { UploadManager } from './sync/upload.js';
 import { WebSocketClient } from './sync/websocket-client.js';
 
 interface PluginData {
   settings: SynclareSettings;
   localIndex: LocalIndexData;
+  lastSyncedAt: string | null;
 }
 
 export default class SynclarePlugin extends Plugin {
   settings: SynclareSettings = DEFAULT_SETTINGS;
   localIndex: LocalIndex = new LocalIndex();
+  /** /sync/changes の基準時刻（3.11節の軽量差分スキャン用）。3.8節の全件突き合わせ完了時にも更新する。 */
+  lastSyncedAt: string | null = null;
 
   /** writeServerContentによる書き込みで発火するvaultイベントを無視するための印（自己エコー防止、5節step4）。 */
   private readonly pendingSelfWrites = new Set<string>();
@@ -24,8 +29,17 @@ export default class SynclarePlugin extends Plugin {
     await this.loadPluginData();
     this.addSettingTab(new SynclareSettingTab(this.app, this));
 
+    // SPEC.md 3.2節: デスクトップ・モバイル共通で、起動時に3.8節スタイルの
+    // 全件突き合わせを実行する（Obsidianを閉じている間の外部編集を取りこぼさないため）。
+    // vault/workspaceの初期化が終わってから実行するためonLayoutReadyを使う。
+    this.app.workspace.onLayoutReady(() => {
+      void this.runBootstrap().catch((error) => {
+        console.error('[synclare] startup bootstrap failed', error);
+      });
+    });
+
     // SPEC.md 3.2節: モバイルはバックグラウンド制約が厳しく、イベント駆動の
-    // ライブ同期は行わずアプリ起動時のフルスキャンに統一する（M9）。
+    // ライブ同期は行わずアプリ起動時のフルスキャンに統一する。
     if (Platform.isDesktopApp) {
       this.uploadManager = new UploadManager(this);
       this.uploadManager.register();
@@ -43,10 +57,15 @@ export default class SynclarePlugin extends Plugin {
     const raw = (await this.loadData()) as Partial<PluginData> | null;
     this.settings = { ...DEFAULT_SETTINGS, ...raw?.settings };
     this.localIndex = new LocalIndex(raw?.localIndex ?? {});
+    this.lastSyncedAt = raw?.lastSyncedAt ?? null;
   }
 
   async savePluginData(): Promise<void> {
-    const data: PluginData = { settings: this.settings, localIndex: this.localIndex.toJSON() };
+    const data: PluginData = {
+      settings: this.settings,
+      localIndex: this.localIndex.toJSON(),
+      lastSyncedAt: this.lastSyncedAt,
+    };
     await this.saveData(data);
   }
 
@@ -120,8 +139,13 @@ export default class SynclarePlugin extends Plugin {
     // TODO(M10): Notice APIでトースト表示する
   }
 
-  /** 差分フルスキャン（5節step5・3.11節）。実装は M9 で追加する。 */
+  /** 3.8節: hashベースの全件突き合わせ（起動時、デスクトップ・モバイル共通）。 */
+  async runBootstrap(): Promise<void> {
+    await runBootstrap(this);
+  }
+
+  /** 5節step5・3.11節: サーバーupdated_at基準の軽量差分スキャン（デスクトップのWS再接続後）。 */
   async runFullScan(): Promise<void> {
-    // TODO(M9): /sync/changes を使った差分スキャンを実行する
+    await runFullScan(this);
   }
 }

@@ -125,11 +125,25 @@ export interface BootstrapConflict {
   serverVersionId: string;
 }
 
+export interface BootstrapMatchedEntry {
+  path: string;
+  fileId: string;
+  versionId: string;
+  contentHash: string;
+}
+
 export interface BootstrapBatchResponse {
   /** サーバーに存在しない = クライアントがアップロードすべきパス */
   localOnly: string[];
   /** 同一パスでcontent_hashが不一致 */
   conflicts: BootstrapConflict[];
+  /**
+   * hashが一致した（=同期済み）ファイル。クライアントはこの情報でローカル
+   * インデックス（file_id/version_id）を補完する。ローカルインデックスが
+   * 空の状態（新規デバイス・data.json消失後の再突き合わせ等）でも、実際に
+   * 何もダウンロードし直すことなくインデックスだけ再構築できるようにするため。
+   */
+  matched: BootstrapMatchedEntry[];
 }
 
 export interface BootstrapCompleteRequest {
@@ -147,6 +161,8 @@ export interface BootstrapDownloadEntry {
 export interface BootstrapCompleteResponse {
   /** どのバッチにも含まれなかった = サーバーのみに存在 = クライアントがダウンロードすべきパス */
   toDownload: BootstrapDownloadEntry[];
+  /** 次回以降の差分フルスキャン（/sync/changes?since=）の基準時刻として使えるサーバー時刻 */
+  serverTime: string;
 }
 
 // 差分フルスキャンAPI（/sync/changes, SPEC.md 5節step5・3.11節）
