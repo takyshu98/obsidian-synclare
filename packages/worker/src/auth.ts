@@ -43,15 +43,27 @@ export function verifyAdminSecret(request: Request, env: Env): boolean {
 }
 
 /**
- * デバイス用Bearerトークンを検証し、有効な場合はDeviceRecordを返す。
+ * デバイストークン文字列を検証し、有効な場合はDeviceRecordを返す。
  * 失効済み・存在しないトークンの場合はnull。副作用としてlast_seen_atを更新する。
  */
-export async function authenticateDevice(request: Request, env: Env): Promise<DeviceRecord | null> {
-  const token = extractBearerToken(request);
-  if (!token) return null;
+export async function authenticateTokenValue(
+  token: string,
+  env: Env,
+): Promise<DeviceRecord | null> {
   const tokenHash = await hashToken(token);
   const device = await findDeviceByTokenHash(env.DB, tokenHash);
   if (!device || device.revokedAt) return null;
   await touchDeviceLastSeen(env.DB, device.id);
   return device;
+}
+
+/**
+ * Authorization: Bearer ヘッダからデバイストークンを検証する（通常のHTTP API用）。
+ * グローバルWebSocket APIはカスタムヘッダを送れないため、WS接続時はクエリパラメータで
+ * トークンを渡し authenticateTokenValue を直接使う（routes/ws.ts参照）。
+ */
+export async function authenticateDevice(request: Request, env: Env): Promise<DeviceRecord | null> {
+  const token = extractBearerToken(request);
+  if (!token) return null;
+  return authenticateTokenValue(token, env);
 }

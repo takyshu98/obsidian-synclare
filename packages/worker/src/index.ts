@@ -13,6 +13,7 @@ import {
   bootstrapStartHandler,
   syncChangesHandler,
 } from './routes/sync.js';
+import { websocketHandler } from './routes/ws.js';
 
 export { VaultRoom } from './durable-objects/VaultRoom.js';
 
@@ -27,7 +28,8 @@ const router = new Router()
   .post('/sync/bootstrap/start', bootstrapStartHandler)
   .post('/sync/bootstrap/batch', bootstrapBatchHandler)
   .post('/sync/bootstrap/complete', bootstrapCompleteHandler)
-  .get('/sync/changes', syncChangesHandler);
+  .get('/sync/changes', syncChangesHandler)
+  .get('/ws', websocketHandler);
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
