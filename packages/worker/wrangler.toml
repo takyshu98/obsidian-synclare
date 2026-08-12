@@ -1,0 +1,29 @@
+name = "obsidian-synclare"
+main = "src/index.ts"
+compatibility_date = "2026-08-01"
+compatibility_flags = ["nodejs_compat"]
+
+# D1: メタデータ管理（vaults/devices/files/file_versions）
+# `wrangler d1 create synclare-db` 実行後、発行された database_id をここに設定する。
+[[d1_databases]]
+binding = "DB"
+database_name = "synclare-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# R2: ファイル本体・過去バージョンのBlobストレージ
+[[r2_buckets]]
+binding = "FILES_BUCKET"
+bucket_name = "synclare-files"
+
+# Durable Objects: Vaultごとに1インスタンス（WebSocket接続保持・ブロードキャスト）
+[[durable_objects.bindings]]
+name = "VAULT_ROOM"
+class_name = "VaultRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["VaultRoom"]
+
+# secrets（`wrangler secret put ADMIN_SECRET` で設定。ここには書かない）
+# - ADMIN_SECRET: /admin/* エンドポイント保護用

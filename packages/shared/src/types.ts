@@ -1,0 +1,181 @@
+// D1レコード型（SPEC.md 4章のデータモデルに対応）
+
+export interface VaultRecord {
+  id: string;
+  name: string;
+  createdAt: string;
+}
+
+export interface DeviceRecord {
+  id: string;
+  vaultId: string;
+  name: string;
+  tokenHash: string;
+  createdAt: string;
+  lastSeenAt: string | null;
+  revokedAt: string | null;
+}
+
+export interface FileRecord {
+  id: string;
+  vaultId: string;
+  path: string;
+  currentVersionId: string | null;
+  deletedAt: string | null;
+  updatedAt: string;
+}
+
+export interface FileVersionRecord {
+  id: string;
+  fileId: string;
+  r2Key: string;
+  contentHash: string;
+  size: number;
+  deviceId: string;
+  createdAt: string;
+}
+
+// HTTPヘッダ名（PUT/GETのファイルAPIで使用）
+
+export const HEADER_EXPECTED_VERSION_ID = 'X-Expected-Version-Id';
+export const HEADER_VERSION_ID = 'X-Version-Id';
+export const HEADER_CONTENT_HASH = 'X-Content-Hash';
+export const HEADER_FILE_ID = 'X-File-Id';
+
+// 管理API（/admin/*, ADMIN_SECRET保護）
+
+export interface CreateVaultRequest {
+  name: string;
+}
+
+export interface CreateVaultResponse {
+  vaultId: string;
+  name: string;
+  createdAt: string;
+}
+
+export interface CreateDeviceRequest {
+  vaultId: string;
+  name: string;
+}
+
+export interface CreateDeviceResponse {
+  deviceId: string;
+  vaultId: string;
+  name: string;
+  /** 平文トークン。このレスポンス以降は取得不可。 */
+  token: string;
+}
+
+export interface RevokeDeviceResponse {
+  ok: true;
+}
+
+// ファイルAPI（/files/*path）
+
+export interface PutFileResponse {
+  fileId: string;
+  versionId: string;
+  contentHash: string;
+  size: number;
+}
+
+export interface VersionConflictResponse {
+  error: 'version_conflict';
+  currentVersionId: string;
+  currentContentHash: string;
+}
+
+export interface DeleteFileResponse {
+  ok: true;
+  deletedAt: string;
+}
+
+export interface RenameFileRequest {
+  newPath: string;
+}
+
+export interface RenameFileResponse {
+  fileId: string;
+  path: string;
+  updatedAt: string;
+}
+
+// ブートストラップAPI（/sync/bootstrap/*, SPEC.md 3.8節）
+
+export interface BootstrapEntry {
+  path: string;
+  contentHash: string;
+  size: number;
+}
+
+export interface BootstrapStartResponse {
+  sessionId: string;
+}
+
+export interface BootstrapBatchRequest {
+  sessionId: string;
+  entries: BootstrapEntry[];
+}
+
+export interface BootstrapConflict {
+  path: string;
+  localContentHash: string;
+  serverContentHash: string;
+  serverVersionId: string;
+}
+
+export interface BootstrapBatchResponse {
+  /** サーバーに存在しない = クライアントがアップロードすべきパス */
+  localOnly: string[];
+  /** 同一パスでcontent_hashが不一致 */
+  conflicts: BootstrapConflict[];
+}
+
+export interface BootstrapCompleteRequest {
+  sessionId: string;
+}
+
+export interface BootstrapDownloadEntry {
+  path: string;
+  fileId: string;
+  versionId: string;
+  contentHash: string;
+  size: number;
+}
+
+export interface BootstrapCompleteResponse {
+  /** どのバッチにも含まれなかった = サーバーのみに存在 = クライアントがダウンロードすべきパス */
+  toDownload: BootstrapDownloadEntry[];
+}
+
+// 差分フルスキャンAPI（/sync/changes, SPEC.md 5節step5・3.11節）
+
+export interface SyncChangeEntry {
+  path: string;
+  fileId: string;
+  versionId: string | null;
+  contentHash: string | null;
+  size: number | null;
+  deletedAt: string | null;
+  updatedAt: string;
+}
+
+export interface SyncChangesResponse {
+  files: SyncChangeEntry[];
+  /** 次回の ?since= に使うサーバー基準時刻（クライアントとのクロックスキュー回避） */
+  serverTime: string;
+}
+
+// Durable Object WebSocketメッセージ（VaultRoomからのブロードキャスト）
+
+export interface FileChangedMessage {
+  type: 'file_changed';
+  fileId: string;
+  path: string;
+  versionId: string;
+  deviceId: string;
+  deletedAt: string | null;
+}
+
+export type ServerWebSocketMessage = FileChangedMessage;

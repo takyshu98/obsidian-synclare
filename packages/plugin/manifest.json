@@ -1,0 +1,9 @@
+{
+  "id": "obsidian-synclare",
+  "name": "Synclare",
+  "version": "0.0.1",
+  "minAppVersion": "1.5.0",
+  "description": "Cloudflareを用いたVault同期プラグイン（個人利用向け）",
+  "author": "shuhei.takiguchi",
+  "isDesktopOnly": false
+}
