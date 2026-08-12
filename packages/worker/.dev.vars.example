@@ -1,0 +1,4 @@
+## `wrangler dev` 実行時にローカルで読み込まれる環境変数。
+## `.dev.vars` としてコピーし、実際の値を設定すること（.dev.vars自体はコミットしない）。
+
+ADMIN_SECRET=change-me-to-a-long-random-secret
