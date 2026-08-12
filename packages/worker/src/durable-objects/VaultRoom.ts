@@ -42,12 +42,15 @@ export class VaultRoom extends DurableObject<Env> {
   }
 
   async webSocketClose(
-    ws: WebSocket,
-    code: number,
-    reason: string,
+    _ws: WebSocket,
+    _code: number,
+    _reason: string,
     _wasClean: boolean,
   ): Promise<void> {
-    ws.close(code, reason);
+    // compatibility_date >= 2026-04-07 では web_socket_auto_reply_to_close によりランタイムが
+    // close handshakeを自動完了するため、ここでws.close()を呼ぶ必要はない。
+    // なお、クライアントが理由なくcloseした場合codeが1005（予約コード）になり得るため、
+    // 明示的にws.close(code, reason)を呼び直すとInvalidAccessErrorになる点に注意。
   }
 
   async webSocketError(ws: WebSocket, _error: unknown): Promise<void> {
