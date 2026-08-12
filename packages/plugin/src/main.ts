@@ -1,4 +1,4 @@
-import { Platform, Plugin, TFile } from 'obsidian';
+import { Notice, Platform, Plugin, TFile } from 'obsidian';
 import { ApiClient } from './api-client.js';
 import { LocalIndex, type LocalIndexData, type LocalIndexEntry } from './local-index.js';
 import { DEFAULT_SETTINGS, SynclareSettingTab, type SynclareSettings } from './settings.js';
@@ -134,9 +134,13 @@ export default class SynclarePlugin extends Plugin {
     await this.savePluginData();
   }
 
-  /** conflict-copy作成時のトースト通知。実装は M10 で追加する。 */
-  notifyConflict(_path: string): void {
-    // TODO(M10): Notice APIでトースト表示する
+  /**
+   * conflict-copy作成時のトースト通知（3.10節）。conflict-copyが作成される都度その場で表示する。
+   * 初回同期時など大量発生時に通知が連発しうる件は、実運用で問題になった場合に
+   * 集約表示へ改善する将来課題として据え置く（3.10節・7節）。
+   */
+  notifyConflict(path: string): void {
+    new Notice(`Synclare: "${path}" で変更が競合したため、conflicted copyを作成しました。`);
   }
 
   /** 3.8節: hashベースの全件突き合わせ（起動時、デスクトップ・モバイル共通）。 */
