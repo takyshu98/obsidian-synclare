@@ -7,6 +7,12 @@ import {
   putFileHandler,
   renameFileHandler,
 } from './routes/files.js';
+import {
+  bootstrapBatchHandler,
+  bootstrapCompleteHandler,
+  bootstrapStartHandler,
+  syncChangesHandler,
+} from './routes/sync.js';
 
 export { VaultRoom } from './durable-objects/VaultRoom.js';
 
@@ -17,7 +23,11 @@ const router = new Router()
   .put('/files/*path', putFileHandler)
   .get('/files/*path', getFileHandler)
   .delete('/files/*path', deleteFileHandler)
-  .patch('/files/*path', renameFileHandler);
+  .patch('/files/*path', renameFileHandler)
+  .post('/sync/bootstrap/start', bootstrapStartHandler)
+  .post('/sync/bootstrap/batch', bootstrapBatchHandler)
+  .post('/sync/bootstrap/complete', bootstrapCompleteHandler)
+  .get('/sync/changes', syncChangesHandler);
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {

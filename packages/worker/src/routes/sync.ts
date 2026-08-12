@@ -1,0 +1,145 @@
+import {
+  type BootstrapBatchResponse,
+  type BootstrapCompleteResponse,
+  type BootstrapConflict,
+  type BootstrapDownloadEntry,
+  type BootstrapStartResponse,
+  type SyncChangeEntry,
+  type SyncChangesResponse,
+  bootstrapBatchSchema,
+  bootstrapCompleteSchema,
+} from '@synclare/shared';
+import { authenticateDevice } from '../auth.js';
+import {
+  clearBootstrapSession,
+  getFileVersionsByIds,
+  getFilesByPaths,
+  listChangesSince,
+  listServerOnlyFiles,
+  recordBootstrapSeenPaths,
+} from '../db.js';
+import { json, jsonError } from '../http.js';
+import type { RouteHandler } from '../router.js';
+
+export const bootstrapStartHandler: RouteHandler = async (request, env) => {
+  const device = await authenticateDevice(request, env);
+  if (!device) return jsonError('unauthorized', 401);
+
+  const response: BootstrapStartResponse = { sessionId: crypto.randomUUID() };
+  return json(response);
+};
+
+export const bootstrapBatchHandler: RouteHandler = async (request, env) => {
+  const device = await authenticateDevice(request, env);
+  if (!device) return jsonError('unauthorized', 401);
+
+  const parsed = bootstrapBatchSchema.safeParse(await request.json().catch(() => null));
+  if (!parsed.success) return jsonError('invalid request body', 400);
+  const { sessionId, entries } = parsed.data;
+
+  const paths = entries.map((entry) => entry.path);
+  const existingFiles = await getFilesByPaths(env.DB, device.vaultId, paths);
+  const fileByPath = new Map(existingFiles.map((file) => [file.path, file]));
+
+  const versionIds = existingFiles
+    .map((file) => file.currentVersionId)
+    .filter((id): id is string => id !== null);
+  const versions = await getFileVersionsByIds(env.DB, versionIds);
+  const versionById = new Map(versions.map((version) => [version.id, version]));
+
+  const localOnly: string[] = [];
+  const conflicts: BootstrapConflict[] = [];
+
+  for (const entry of entries) {
+    const file = fileByPath.get(entry.path);
+    // サーバーに存在しない、またはソフトデリート済み = クライアント側からのアップロードで作成/復活させる
+    if (!file || file.deletedAt || !file.currentVersionId) {
+      localOnly.push(entry.path);
+      continue;
+    }
+    const version = versionById.get(file.currentVersionId);
+    if (version && version.contentHash !== entry.contentHash) {
+      conflicts.push({
+        path: entry.path,
+        localContentHash: entry.contentHash,
+        serverContentHash: version.contentHash,
+        serverVersionId: file.currentVersionId,
+      });
+    }
+    // hash一致 = 同期済みなので何もしない
+  }
+
+  await recordBootstrapSeenPaths(env.DB, { sessionId, vaultId: device.vaultId, paths });
+
+  const response: BootstrapBatchResponse = { localOnly, conflicts };
+  return json(response);
+};
+
+export const bootstrapCompleteHandler: RouteHandler = async (request, env) => {
+  const device = await authenticateDevice(request, env);
+  if (!device) return jsonError('unauthorized', 401);
+
+  const parsed = bootstrapCompleteSchema.safeParse(await request.json().catch(() => null));
+  if (!parsed.success) return jsonError('invalid request body', 400);
+  const { sessionId } = parsed.data;
+
+  const serverOnlyFiles = await listServerOnlyFiles(env.DB, device.vaultId, sessionId);
+  const versionIds = serverOnlyFiles
+    .map((file) => file.currentVersionId)
+    .filter((id): id is string => id !== null);
+  const versions = await getFileVersionsByIds(env.DB, versionIds);
+  const versionById = new Map(versions.map((version) => [version.id, version]));
+
+  const toDownload: BootstrapDownloadEntry[] = [];
+  for (const file of serverOnlyFiles) {
+    const version = file.currentVersionId ? versionById.get(file.currentVersionId) : undefined;
+    if (!version) continue;
+    toDownload.push({
+      path: file.path,
+      fileId: file.id,
+      versionId: version.id,
+      contentHash: version.contentHash,
+      size: version.size,
+    });
+  }
+
+  await clearBootstrapSession(env.DB, sessionId);
+
+  const response: BootstrapCompleteResponse = { toDownload };
+  return json(response);
+};
+
+export const syncChangesHandler: RouteHandler = async (request, env) => {
+  const device = await authenticateDevice(request, env);
+  if (!device) return jsonError('unauthorized', 401);
+
+  const url = new URL(request.url);
+  const since = url.searchParams.get('since');
+  if (!since) return jsonError('since query parameter required', 400);
+
+  const files = await listChangesSince(env.DB, device.vaultId, since);
+  const versionIds = files
+    .map((file) => file.currentVersionId)
+    .filter((id): id is string => id !== null);
+  const versions = await getFileVersionsByIds(env.DB, versionIds);
+  const versionById = new Map(versions.map((version) => [version.id, version]));
+
+  const changeEntries: SyncChangeEntry[] = files.map((file) => {
+    const version = file.currentVersionId ? versionById.get(file.currentVersionId) : undefined;
+    return {
+      path: file.path,
+      fileId: file.id,
+      versionId: version?.id ?? null,
+      contentHash: version?.contentHash ?? null,
+      size: version?.size ?? null,
+      deletedAt: file.deletedAt,
+      updatedAt: file.updatedAt,
+    };
+  });
+
+  const response: SyncChangesResponse = {
+    files: changeEntries,
+    serverTime: new Date().toISOString(),
+  };
+  return json(response);
+};

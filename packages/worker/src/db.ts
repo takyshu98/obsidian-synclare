@@ -234,3 +234,76 @@ export async function listFileVersionsDesc(
 export async function deleteFileVersionRow(db: D1Database, versionId: string): Promise<void> {
   await db.prepare('DELETE FROM file_versions WHERE id = ?').bind(versionId).run();
 }
+
+export async function getFilesByPaths(
+  db: D1Database,
+  vaultId: string,
+  paths: string[],
+): Promise<FileRecord[]> {
+  if (paths.length === 0) return [];
+  const placeholders = paths.map(() => '?').join(',');
+  const { results } = await db
+    .prepare(`SELECT * FROM files WHERE vault_id = ? AND path IN (${placeholders})`)
+    .bind(vaultId, ...paths)
+    .all<Record<string, unknown>>();
+  return results.map(rowToFile);
+}
+
+export async function getFileVersionsByIds(
+  db: D1Database,
+  versionIds: string[],
+): Promise<FileVersionRecord[]> {
+  if (versionIds.length === 0) return [];
+  const placeholders = versionIds.map(() => '?').join(',');
+  const { results } = await db
+    .prepare(`SELECT * FROM file_versions WHERE id IN (${placeholders})`)
+    .bind(...versionIds)
+    .all<Record<string, unknown>>();
+  return results.map(rowToFileVersion);
+}
+
+/** 3.8節ブートストラップフロー: バッチで送られてきたpathを「見た」ものとして記録する。 */
+export async function recordBootstrapSeenPaths(
+  db: D1Database,
+  params: { sessionId: string; vaultId: string; paths: string[] },
+): Promise<void> {
+  if (params.paths.length === 0) return;
+  const stmt = db.prepare(
+    'INSERT OR IGNORE INTO bootstrap_seen_paths (session_id, path, vault_id) VALUES (?, ?, ?)',
+  );
+  await db.batch(params.paths.map((path) => stmt.bind(params.sessionId, path, params.vaultId)));
+}
+
+/** セッション中どのバッチにも登場しなかった=サーバーのみに存在するファイル一覧。 */
+export async function listServerOnlyFiles(
+  db: D1Database,
+  vaultId: string,
+  sessionId: string,
+): Promise<FileRecord[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT * FROM files
+       WHERE vault_id = ? AND deleted_at IS NULL
+         AND path NOT IN (SELECT path FROM bootstrap_seen_paths WHERE session_id = ?)`,
+    )
+    .bind(vaultId, sessionId)
+    .all<Record<string, unknown>>();
+  return results.map(rowToFile);
+}
+
+export async function clearBootstrapSession(db: D1Database, sessionId: string): Promise<void> {
+  await db.prepare('DELETE FROM bootstrap_seen_paths WHERE session_id = ?').bind(sessionId).run();
+}
+
+/** 5節step5・3.11節: updated_at基準の差分フルスキャン（ソフトデリートも含む）。 */
+export async function listChangesSince(
+  db: D1Database,
+  vaultId: string,
+  since: string,
+): Promise<FileRecord[]> {
+  const { results } = await db
+    .prepare('SELECT * FROM files WHERE vault_id = ? AND updated_at > ? ORDER BY updated_at ASC')
+    .bind(vaultId, since)
+    .all<Record<string, unknown>>();
+  return results.map(rowToFile);
+}
