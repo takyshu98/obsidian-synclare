@@ -1,12 +1,7 @@
 import type { DeviceRecord } from '@synclare/shared';
 import { findDeviceByTokenHash, touchDeviceLastSeen } from './db.js';
 import type { Env } from './env.js';
-
-function toHex(buffer: ArrayBuffer): string {
-  return Array.from(new Uint8Array(buffer))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-}
+import { sha256Hex } from './hash.js';
 
 function base64UrlEncode(bytes: Uint8Array): string {
   let binary = '';
@@ -21,8 +16,7 @@ export function generateToken(): string {
 }
 
 export async function hashToken(token: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
-  return toHex(digest);
+  return sha256Hex(new TextEncoder().encode(token));
 }
 
 /** タイミング攻撃を避けるための定数時間文字列比較。 */
