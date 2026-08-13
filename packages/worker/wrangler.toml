@@ -8,7 +8,7 @@ compatibility_flags = ["nodejs_compat"]
 [[d1_databases]]
 binding = "DB"
 database_name = "synclare-db"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "3aa9487e-4190-4af5-9996-ab572a971a5b"
 migrations_dir = "migrations"
 
 # R2: ファイル本体・過去バージョンのBlobストレージ

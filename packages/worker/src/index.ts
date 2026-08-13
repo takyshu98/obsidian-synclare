@@ -18,6 +18,7 @@ import { websocketHandler } from './routes/ws.js';
 export { VaultRoom } from './durable-objects/VaultRoom.js';
 
 const router = new Router()
+  .get('/', () => new Response('obsidian-synclare worker', { status: 200 }))
   .post('/admin/vaults', createVaultHandler)
   .post('/admin/devices', createDeviceHandler)
   .post('/admin/devices/:id/revoke', revokeDeviceHandler)
