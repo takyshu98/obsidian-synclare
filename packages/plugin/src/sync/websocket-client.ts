@@ -5,10 +5,14 @@ const INITIAL_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 30000;
 
 /**
- * デスクトップ専用: Durable Object (VaultRoom) とのWebSocket接続を維持し、
- * 他デバイスからのfile_changed通知をローカルVaultへ反映する（5節step3-4）。
+ * Durable Object (VaultRoom) とのWebSocket接続を維持し、他デバイスからの
+ * file_changed通知をローカルVaultへ反映する（5節step3-4）。
  * 切断時はexponential backoff（1秒→30秒上限）で再接続し、再接続成功時は
  * 必ず差分フルスキャンを実行する（3.11節）。
+ *
+ * デスクトップはアプリ起動中ずっと接続を維持する。モバイルはバックグラウンド中の
+ * 接続維持が許可されないため（3.2節）、main.tsからフォアグラウンド中のみ
+ * start/stopを呼び分けて使う（visibilitychange連動）。
  */
 export class WebSocketClient {
   private ws: WebSocket | null = null;
@@ -21,6 +25,13 @@ export class WebSocketClient {
 
   start(): void {
     this.stopped = false;
+    if (this.reconnectTimer !== null) {
+      // 再接続待ち中のstart()呼び出し（例: フォアグラウンド復帰）は待たずに即座に接続を試みる
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+      this.reconnectAttempt = 0;
+    }
+    if (this.ws !== null) return; // 既に接続済み/接続試行中なら二重接続しない
     this.connect();
   }
 

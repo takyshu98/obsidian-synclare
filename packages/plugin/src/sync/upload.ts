@@ -4,8 +4,10 @@ import type SynclarePlugin from '../main.js';
 import { createConflictCopy } from './conflict.js';
 
 /**
- * デスクトップ専用: app.vaultのcreate/modify/delete/renameイベントを購読し、
- * ローカル変更をWorker APIへアップロードする（SPEC.md 5節step1-2、3.9節）。
+ * app.vaultのcreate/modify/delete/renameイベントを購読し、ローカル変更を
+ * Worker APIへアップロードする（SPEC.md 5節step1-2、3.9節）。デスクトップ・
+ * モバイル問わずアプリがフォアグラウンドでJSが実行されている間は動作する
+ * （サスペンド中はそもそもイベントが発火しないため、常時登録して問題ない）。
  */
 export class UploadManager {
   constructor(private readonly plugin: SynclarePlugin) {}

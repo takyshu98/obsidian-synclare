@@ -39,24 +39,33 @@ export default class SynclarePlugin extends Plugin {
       });
     });
 
-    // SPEC.md 3.2節: モバイルはバックグラウンド制約が厳しく、イベント駆動の
-    // ライブ同期は行わずアプリ起動時のフルスキャンに統一する。
-    if (Platform.isDesktopApp) {
-      this.uploadManager = new UploadManager(this);
-      this.uploadManager.register();
+    // app.vaultのイベント購読自体はプラットフォーム非依存で安全（アプリがサスペンド中は
+    // そもそもJSが実行されずイベントも発火しないため、モバイルで登録しっぱなしにしても
+    // バックグラウンド動作の制約には抵触しない）。
+    this.uploadManager = new UploadManager(this);
+    this.uploadManager.register();
 
-      this.webSocketClient = new WebSocketClient(this);
+    this.webSocketClient = new WebSocketClient(this);
+
+    if (Platform.isDesktopApp) {
+      // デスクトップはウィンドウが最小化・非フォーカスでも接続を維持し続ける。
       this.webSocketClient.start();
     } else {
-      // モバイルOSはアプリをバックグラウンドに置いてもプロセスを生かしたままにするため、
-      // ホーム画面等から「開き直した」ときonload()は再実行されない（既存プロセスの
-      // レジュームに過ぎないため）。WebViewのvisibilitychangeでフォアグラウンド復帰を検知し、
-      // その都度3.8節スタイルの全件突き合わせを実行することで「アプリ起動時」を補う。
+      // SPEC.md 3.2節が禁じているのは「バックグラウンドでの」接続維持であり、
+      // フォアグラウンド中はモバイルでもWebSocketによるライブ同期を行って構わない。
+      // WebViewのvisibilitychangeでフォアグラウンド/バックグラウンドの遷移を検知し、
+      // 復帰時は接続開始＋3.8節スタイルの全件突き合わせ（アプリ起動時の代替、上記参照）、
+      // 離脱時は接続を切ってバッテリー・無駄な再接続試行を避ける。
+      this.webSocketClient.start();
       this.registerDomEvent(document, 'visibilitychange', () => {
-        if (document.visibilityState !== 'visible') return;
-        void this.runBootstrap().catch((error) => {
-          console.error('[synclare] resume bootstrap failed', error);
-        });
+        if (document.visibilityState === 'visible') {
+          void this.runBootstrap().catch((error) => {
+            console.error('[synclare] resume bootstrap failed', error);
+          });
+          this.webSocketClient?.start();
+        } else {
+          this.webSocketClient?.stop();
+        }
       });
     }
   }
