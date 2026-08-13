@@ -24,6 +24,7 @@ export default class SynclarePlugin extends Plugin {
 
   private uploadManager: UploadManager | null = null;
   private webSocketClient: WebSocketClient | null = null;
+  private bootstrapRunning = false;
 
   async onload(): Promise<void> {
     await this.loadPluginData();
@@ -46,6 +47,17 @@ export default class SynclarePlugin extends Plugin {
 
       this.webSocketClient = new WebSocketClient(this);
       this.webSocketClient.start();
+    } else {
+      // モバイルOSはアプリをバックグラウンドに置いてもプロセスを生かしたままにするため、
+      // ホーム画面等から「開き直した」ときonload()は再実行されない（既存プロセスの
+      // レジュームに過ぎないため）。WebViewのvisibilitychangeでフォアグラウンド復帰を検知し、
+      // その都度3.8節スタイルの全件突き合わせを実行することで「アプリ起動時」を補う。
+      this.registerDomEvent(document, 'visibilitychange', () => {
+        if (document.visibilityState !== 'visible') return;
+        void this.runBootstrap().catch((error) => {
+          console.error('[synclare] resume bootstrap failed', error);
+        });
+      });
     }
   }
 
@@ -143,9 +155,18 @@ export default class SynclarePlugin extends Plugin {
     new Notice(`Synclare: "${path}" で変更が競合したため、conflicted copyを作成しました。`);
   }
 
-  /** 3.8節: hashベースの全件突き合わせ（起動時、デスクトップ・モバイル共通）。 */
+  /**
+   * 3.8節: hashベースの全件突き合わせ（起動時、デスクトップ・モバイル共通）。
+   * onLayoutReadyとvisibilitychangeがほぼ同時に発火するケース等で多重実行しないようガードする。
+   */
   async runBootstrap(): Promise<void> {
-    await runBootstrap(this);
+    if (this.bootstrapRunning) return;
+    this.bootstrapRunning = true;
+    try {
+      await runBootstrap(this);
+    } finally {
+      this.bootstrapRunning = false;
+    }
   }
 
   /** 5節step5・3.11節: サーバーupdated_at基準の軽量差分スキャン（デスクトップのWS再接続後）。 */
