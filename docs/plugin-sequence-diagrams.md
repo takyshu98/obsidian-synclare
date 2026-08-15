@@ -112,6 +112,7 @@ sequenceDiagram
 sequenceDiagram
     participant DO as VaultRoom (Durable Object)
     participant WS as WebSocketClient
+    participant Lock as PathLock
     participant Idx as LocalIndex
     participant Main as SynclarePlugin
     participant Api as ApiClient
@@ -121,19 +122,23 @@ sequenceDiagram
     WS->>WS: applyRemoteChange(message)
 
     alt message.deletedAt がある
-        WS->>Main: deleteLocalFile(message.path)
+        WS->>Lock: run(message.path, () => deleteLocalFile(message.path))
+        Lock->>Main: deleteLocalFile(message.path)
     else
         WS->>Idx: findPathByFileId(message.fileId)
         opt 同一fileIdが別パスに存在（＝他デバイスでのrename）
-            WS->>Main: renameLocalFile(existingPath, message.path)
+            WS->>Lock: run(existingPath, () => renameLocalFile(existingPath, message.path))
+            Lock->>Main: renameLocalFile(existingPath, message.path)
         end
-        WS->>Idx: get(message.path)
+        WS->>Lock: run(message.path, async () => {...})
+        Lock->>Idx: get(message.path)
         alt versionIdが既に一致
-            WS->>WS: 何もしない（反映済み、renameのみで完了）
+            Lock->>Lock: 何もしない（反映済み、renameのみで完了）
         else 未反映（新規 or rename後に内容も変わっている）
-            WS->>Api: getFile(message.path)
-            Api-->>WS: {content, fileId, versionId, contentHash}
-            WS->>Main: writeServerContent(message.path, content, {...})
+            Lock->>Api: getFile(message.path)
+            Api-->>Lock: {content, fileId, versionId, contentHash}
+            Lock->>Idx: get(message.path)（ロック取得〜getFile完了の間に<br/>別経路で最新化されていないか再チェック）
+            Lock->>Main: writeServerContent(message.path, content, {...})
         end
     end
 ```
@@ -151,13 +156,15 @@ sequenceDiagram
     participant Idx as LocalIndex
     participant Conc as concurrency.ts
     participant Conflict as conflict.ts
+    participant Lock as PathLock
 
     Main->>Boot: runBootstrap(plugin)
     Boot->>Vault: getFiles()（現在のVault内全ファイル）
     Boot->>Idx: paths()（既知だが今は無いpathを検出）
     loop 消えたpathごと
-        Boot->>Api: deleteFile(path, versionId)
-        Boot->>Idx: delete(path)
+        Boot->>Lock: run(path, async () => {...})
+        Lock->>Api: deleteFile(path, versionId)
+        Lock->>Idx: delete(path)
     end
     Boot->>Main: savePluginData()
 
@@ -175,10 +182,11 @@ sequenceDiagram
     Boot->>Api: bootstrapComplete({sessionId})
     Api-->>Boot: {toDownload, serverTime}
 
-    Boot->>Conc: runWithConcurrencyLimit(localOnly, 4, uploadLocalOnly)
-    Boot->>Conc: runWithConcurrencyLimit(conflicts, 4, resolveBootstrapConflict)
+    Boot->>Conc: runWithConcurrencyLimit(localOnly, 4, path => Lock.run(path, uploadLocalOnly))
+    Boot->>Conc: runWithConcurrencyLimit(conflicts, 4, c => Lock.run(c.path, resolveBootstrapConflict))
     Note over Conflict: resolveBootstrapConflict内でcreateConflictCopy→<br/>getFile→writeServerContent→notifyConflictを実行<br/>（図2の409分岐と同じパターン）
-    Boot->>Conc: runWithConcurrencyLimit(toDownload, 4, downloadServerOnly)
+    Boot->>Conc: runWithConcurrencyLimit(toDownload, 4, e => Lock.run(e.path, downloadServerOnly))
+    Note over Lock: 4並列ワーカーが異なるpathを同時に処理する分には<br/>ロックは競合しないが、WS受信・フルスキャンなど他の<br/>経路が同じpathを触っていれば直列化される
 
     Boot->>Main: plugin.lastSyncedAt = serverTime
     Boot->>Main: savePluginData()
@@ -187,3 +195,5 @@ sequenceDiagram
 ## 読み解きの起点
 
 コードを初めて読むときは 1→2→3→4→5 の順に読むと、`main.ts`が薄いオーケストレーション層で、実際のロジックが`sync/*.ts`の各モジュールに分かれている構造が掴みやすい。特に3（自己エコー防止）は2・4・5すべてから間接的に使われる共通基盤なので、先に理解しておくと残りが読みやすくなる。
+
+もう1つの横断的な仕組みが`PathLock`（`sync/path-lock.ts`）で、図4・図5に登場する。WebSocket受信・アップロード・フルスキャン・ブートストラップは互いに独立した非同期フローだが、同じpathを同時に触ると新しい内容が古い内容で上書きされる競合が起きうる。`plugin.pathLock.run(path, fn)`はpathごとにfnの実行を直列化するだけの薄いキューで、異なるpath同士は並行に処理される。

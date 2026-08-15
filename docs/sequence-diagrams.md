@@ -27,30 +27,44 @@ sequenceDiagram
 
 ## 2. WebSocket接続の確立
 
-`main.ts`の`WebSocketClient.start()`（プラグイン起動時・モバイルのフォアグラウンド復帰時）で開始される。グローバルWebSocket APIはカスタムヘッダを送れないため、認証トークンはクエリパラメータで渡す（`routes/ws.ts`のコメント参照）。
+`main.ts`の`WebSocketClient.start()`（プラグイン起動時・モバイルのフォアグラウンド復帰時）で開始される。グローバルWebSocket APIはカスタムヘッダを送れず、クエリパラメータでしか認証情報を渡せない。長期有効なデバイストークンを直接そこに載せるとログ・プロキシ等に残るリスクがあるため、事前に`POST /ws/ticket`（通常のHTTPリクエストなのでAuthorizationヘッダで認証できる）で60秒だけ有効な一度きりのチケットを発行し、それをWS接続のクエリに使う2段階になっている（`routes/ws.ts`のコメント参照）。
 
 ```mermaid
 sequenceDiagram
     participant B as DeviceB（プラグイン）
     participant Worker as Worker (routes/ws.ts)
+    participant D1
     participant DO as VaultRoom (Durable Object)
 
-    Note over B: WebSocketClient.start()
-    B->>Worker: GET /ws?token=tokenB<br/>Upgrade: websocket
-    Worker->>Worker: authenticateTokenValue(tokenB)
-    alt トークン不正
+    Note over B: WebSocketClient.start() → connect()
+    B->>Worker: POST /ws/ticket<br/>Authorization: Bearer tokenB
+    Worker->>Worker: authenticateDevice(tokenB)
+    Worker->>D1: 期限切れチケット掃除 + INSERT INTO ws_tickets<br/>(createWsTicket)
+    Worker-->>B: 200 {ticket, expiresAt}<br/>（60秒有効・未使用）
+
+    Note over B: WebSocket(`wss://.../ws?ticket=...`)を生成
+    B->>Worker: GET /ws?ticket=...<br/>Upgrade: websocket
+    alt Upgradeヘッダなし
+        Worker-->>B: 426 expected websocket upgrade<br/>（チケットは消費しない）
+    else ticketクエリなし
         Worker-->>B: 401 unauthorized
-    else Upgradeヘッダなし
-        Worker-->>B: 426 expected websocket upgrade
-    else トークン正当 かつ Upgrade: websocket
-        Worker->>Worker: env.VAULT_ROOM.idFromName(vaultId)でスタブ取得
-        Worker->>DO: fetch(request)<br/>X-Device-Id ヘッダを付与して転送
-        DO->>DO: new WebSocketPair()
-        DO->>DO: ctx.acceptWebSocket(server, [deviceId])<br/>（Hibernation API）
-        DO->>DO: server.serializeAttachment({deviceId})<br/>（ブロードキャスト時の発生源除外用）
-        DO-->>Worker: 101 Switching Protocols<br/>(Response.webSocket = client)
-        Worker-->>B: 101 Switching Protocols
-        Note over B,DO: WebSocket確立。以降は双方向のフレームのみ<br/>（HTTPリクエスト/レスポンスのやり取りではない）
+    else
+        Worker->>D1: UPDATE ws_tickets SET used_at=...<br/>WHERE id=? AND used_at IS NULL AND expires_at > now<br/>RETURNING device_id（consumeWsTicket、原子的に検証+消費）
+        alt 存在しない/期限切れ/使用済み
+            D1-->>Worker: 0行
+            Worker-->>B: 401 unauthorized
+        else 有効なチケット
+            D1-->>Worker: deviceId
+            Worker->>D1: SELECT devices（revoked_atを再チェック）
+            Worker->>Worker: env.VAULT_ROOM.idFromName(vaultId)でスタブ取得
+            Worker->>DO: fetch(request)<br/>X-Device-Id ヘッダを付与して転送
+            DO->>DO: new WebSocketPair()
+            DO->>DO: ctx.acceptWebSocket(server, [deviceId])<br/>（Hibernation API）
+            DO->>DO: server.serializeAttachment({deviceId})<br/>（ブロードキャスト時の発生源除外用）
+            DO-->>Worker: 101 Switching Protocols<br/>(Response.webSocket = client)
+            Worker-->>B: 101 Switching Protocols
+            Note over B,DO: WebSocket確立。以降は双方向のフレームのみ<br/>（HTTPリクエスト/レスポンスのやり取りではない）
+        end
     end
 ```
 
@@ -97,24 +111,28 @@ sequenceDiagram
 sequenceDiagram
     participant B as DeviceB
     participant Worker as Worker (routes/ws.ts)
+    participant D1
     participant DO as VaultRoom
 
     Note over B,DO: 何らかの理由で接続が切れる
     DO--xB: close event
     B->>B: ws.addEventListener('close')<br/>→ scheduleReconnect()
     Note over B: 1秒後にリトライ（INITIAL_BACKOFF_MS）
-    B->>Worker: GET /ws?token=tokenB（再接続試行1）
+    B->>Worker: POST /ws/ticket（再接続試行1: 新しいチケットを都度発行）
     Worker--xB: 失敗（ネットワーク未回復等）
     B->>B: scheduleReconnect()<br/>次は2秒後（バックオフ倍加、上限30秒）
     Note over B: 2秒後にリトライ
-    B->>Worker: GET /ws?token=tokenB（再接続試行2）
-    Worker->>DO: fetch(...)（2.と同じ確立フロー）
+    B->>Worker: POST /ws/ticket（再接続試行2）
+    Worker-->>B: 200 {ticket, expiresAt}
+    B->>Worker: GET /ws?ticket=...（2.と同じ確立フロー）
+    Worker->>D1: consumeWsTicket（原子的に検証+消費）
+    Worker->>DO: fetch(...)
     DO-->>B: 101 Switching Protocols
     B->>B: open イベント: reconnectAttempt を 0 にリセット
     B->>B: hasConnectedBefore=true なので<br/>plugin.runFullScan() を実行（3.11節）
     B->>Worker: GET /sync/changes?since=lastSyncedAt
-    Worker->>D1: SELECT files WHERE vault_id=? AND updated_at > ?
-    Worker-->>B: {files:[...], serverTime}
+    Worker->>D1: getCurrentD1Timestamp（highWater確定）+<br/>SELECT files WHERE updated_at > since AND updated_at <= highWater
+    Worker-->>B: {files:[...], serverTime: highWater}
     B->>B: 差分があった各ファイルをGET /files/*で取得し反映
 ```
 
@@ -176,5 +194,5 @@ sequenceDiagram
 
 ## 補足
 
-- 1のみ`verifyAdminSecret()`（`ADMIN_SECRET`との定数時間比較）で認証し、2〜6はすべて`authenticateDevice()`/`authenticateTokenValue()`（Bearerトークン→D1の`token_hash`照合）を経由する。この2系統の認証がすべてのエンドポイントの入り口。
+- 認証は3系統ある。1のみ`verifyAdminSecret()`（`ADMIN_SECRET`との定数時間比較）。通常のHTTP API（1以外のBearerトークンを使う箇所、`POST /ws/ticket`含む）は`authenticateDevice()`/`authenticateTokenValue()`（Bearerトークン→D1の`token_hash`照合）。WebSocket本接続（`GET /ws`）だけは`consumeWsTicket()`（`POST /ws/ticket`で事前発行した一度きりのチケットIDを検証・消費）を使い、デバイストークン自体はWS接続のクエリパラメータには載せない。
 - WebSocket（2〜4）はデスクトップは常時、モバイルはフォアグラウンド中のみ有効（`main.ts`参照）。バックグラウンド遷移時はDeviceB側から能動的に切断し、再接続はしない。
