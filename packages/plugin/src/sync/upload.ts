@@ -48,59 +48,77 @@ export class UploadManager {
     const api = this.plugin.getApiClient();
     if (!api) return;
 
-    const content = await this.plugin.app.vault.readBinary(file);
-    const existing = this.plugin.localIndex.get(file.path);
+    await this.plugin.pathLock.run(file.path, async () => {
+      const content = await this.plugin.app.vault.readBinary(file);
+      const existing = this.plugin.localIndex.get(file.path);
 
-    try {
-      const result = await api.putFile(file.path, content, existing?.versionId ?? null);
-      this.plugin.localIndex.set(file.path, {
-        fileId: result.fileId,
-        versionId: result.versionId,
-        contentHash: result.contentHash,
-      });
-      await this.plugin.savePluginData();
-    } catch (error) {
-      if (error instanceof VersionConflictError) {
-        await this.resolveConflict(api, file, content);
-        return;
+      try {
+        const result = await api.putFile(file.path, content, existing?.versionId ?? null);
+        this.plugin.localIndex.set(file.path, {
+          fileId: result.fileId,
+          versionId: result.versionId,
+          contentHash: result.contentHash,
+        });
+        await this.plugin.savePluginData();
+      } catch (error) {
+        if (error instanceof VersionConflictError) {
+          await this.resolveConflict(api, file, content);
+          return;
+        }
+        throw error;
       }
-      throw error;
-    }
+    });
   }
 
   async delete(path: string): Promise<void> {
     const api = this.plugin.getApiClient();
     if (!api) return;
-    const existing = this.plugin.localIndex.get(path);
-    if (!existing) return; // サーバー未同期のファイルは何もしない
+    await this.plugin.pathLock.run(path, async () => {
+      const existing = this.plugin.localIndex.get(path);
+      if (!existing) return; // サーバー未同期のファイルは何もしない
 
-    try {
-      await api.deleteFile(path, existing.versionId);
-      this.plugin.localIndex.delete(path);
-      await this.plugin.savePluginData();
-    } catch (error) {
-      if (error instanceof VersionConflictError) {
-        // サーバー側で先に変更が入っていた場合、削除は行わず次回フルスキャンでの
-        // 整合に委ねる（3.3節はファイル削除とのコンフリクトのルールを定めていないため簡易対応）。
-        return;
+      try {
+        await api.deleteFile(path, existing.versionId);
+        this.plugin.localIndex.delete(path);
+        await this.plugin.savePluginData();
+      } catch (error) {
+        if (error instanceof VersionConflictError) {
+          // サーバー側で先に変更が入っていた場合、削除は行わず次回フルスキャンでの
+          // 整合に委ねる（3.3節はファイル削除とのコンフリクトのルールを定めていないため簡易対応）。
+          return;
+        }
+        throw error;
       }
-      throw error;
-    }
+    });
   }
 
   async rename(file: TFile, oldPath: string): Promise<void> {
     const api = this.plugin.getApiClient();
     if (!api) return;
-    const existing = this.plugin.localIndex.get(oldPath);
-    if (!existing) {
-      // サーバーに未登録のファイル -> 通常のアップロードとして扱う
-      await this.upload(file);
-      return;
-    }
+    await this.plugin.pathLock.run(oldPath, async () => {
+      const existing = this.plugin.localIndex.get(oldPath);
+      if (!existing) {
+        // サーバーに未登録のファイル -> 通常のアップロードとして扱う
+        await this.upload(file);
+        return;
+      }
 
-    await api.renameFile(oldPath, file.path);
-    this.plugin.localIndex.rename(oldPath, file.path);
-    await this.plugin.savePluginData();
+      try {
+        await api.renameFile(oldPath, file.path, existing.versionId);
+      } catch (error) {
+        if (error instanceof VersionConflictError) {
+          // サーバー側で先に変更が入っていた場合、リネームは行わず次回フルスキャンでの
+          // 整合に委ねる（deleteと同様の簡易対応）。
+          return;
+        }
+        throw error;
+      }
+
+      await this.plugin.pathLock.run(file.path, async () => {
+        this.plugin.localIndex.rename(oldPath, file.path);
+        await this.plugin.savePluginData();
+      });
+    });
   }
 
   private async resolveConflict(
@@ -116,11 +134,13 @@ export class UploadManager {
     );
 
     const server = await api.getFile(file.path);
-    await this.plugin.writeServerContent(file.path, server.content, {
-      fileId: server.fileId,
-      versionId: server.versionId,
-      contentHash: server.contentHash,
-    });
+    // ローカルの変更は直前にconflict-copyへ退避済みのため、ここでの二重チェックは不要。
+    await this.plugin.writeServerContent(
+      file.path,
+      server.content,
+      { fileId: server.fileId, versionId: server.versionId, contentHash: server.contentHash },
+      { allowOverwriteDirty: true },
+    );
 
     this.plugin.notifyConflict(file.path);
   }

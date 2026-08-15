@@ -70,9 +70,18 @@ export class Router {
       const match = route.regex.exec(url.pathname);
       if (!match) continue;
       const params: Record<string, string> = {};
-      route.keys.forEach((key, i) => {
-        params[key] = decodeURIComponent(match[i + 1] ?? '');
-      });
+      try {
+        route.keys.forEach((key, i) => {
+          params[key] = decodeURIComponent(match[i + 1] ?? '');
+        });
+      } catch {
+        // 不正なパーセントエンコーディング（例: 単独の "%"）はdecodeURIComponentが
+        // URIErrorを投げる。ハンドラに渡さず400として扱う。
+        return new Response(JSON.stringify({ error: 'malformed path' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        });
+      }
       return route.handler(request, env, ctx, params);
     }
     return new Response('not found', { status: 404 });

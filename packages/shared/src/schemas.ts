@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isSafeVaultPath } from './path.js';
 
 export const createVaultSchema = z.object({
   name: z.string().min(1).max(200),
@@ -10,11 +11,11 @@ export const createDeviceSchema = z.object({
 });
 
 export const renameFileSchema = z.object({
-  newPath: z.string().min(1).max(1024),
+  newPath: z.string().min(1).max(1024).refine(isSafeVaultPath, 'invalid path'),
 });
 
 export const bootstrapEntrySchema = z.object({
-  path: z.string().min(1).max(1024),
+  path: z.string().min(1).max(1024).refine(isSafeVaultPath, 'invalid path'),
   contentHash: z.string().min(1),
   size: z.number().int().nonnegative(),
 });

@@ -1,10 +1,15 @@
-import { Notice, Platform, Plugin, TFile } from 'obsidian';
+import { isSafeVaultPath } from '@synclare/shared';
+import { Notice, Platform, Plugin, TFile, TFolder } from 'obsidian';
 import { ApiClient } from './api-client.js';
+import { sha256Hex } from './hash.js';
 import { LocalIndex, type LocalIndexData, type LocalIndexEntry } from './local-index.js';
 import { DEFAULT_SETTINGS, SynclareSettingTab, type SynclareSettings } from './settings.js';
 import { runBootstrap } from './sync/bootstrap.js';
+import { createConflictCopy } from './sync/conflict.js';
 import { runFullScan } from './sync/full-scan.js';
+import { PathLock } from './sync/path-lock.js';
 import { UploadManager } from './sync/upload.js';
+import { parentFolderPath } from './sync/vault-paths.js';
 import { WebSocketClient } from './sync/websocket-client.js';
 
 interface PluginData {
@@ -21,6 +26,12 @@ export default class SynclarePlugin extends Plugin {
 
   /** writeServerContentによる書き込みで発火するvaultイベントを無視するための印（自己エコー防止、5節step4）。 */
   private readonly pendingSelfWrites = new Set<string>();
+
+  /**
+   * pathごとの同期操作を直列化するロック。WebSocket受信・アップロード・フルスキャン・
+   * ブートストラップが同一pathに同時に書き込むことによる競合を防ぐ。
+   */
+  readonly pathLock = new PathLock();
 
   private uploadManager: UploadManager | null = null;
   private webSocketClient: WebSocketClient | null = null;
@@ -114,20 +125,80 @@ export default class SynclarePlugin extends Plugin {
   }
 
   /**
+   * pendingSelfWritesへの印付けと、対応するvault操作を対にして実行する。
+   * 操作が例外を投げた場合は対応するvaultイベントが発火しないため、印を残さず
+   * ここで消費する（残ったままだと後続の本物のユーザー操作を誤って無視してしまう）。
+   */
+  private async runSelfWrite(path: string, operation: () => Promise<unknown>): Promise<void> {
+    this.pendingSelfWrites.add(path);
+    try {
+      await operation();
+    } catch (error) {
+      this.pendingSelfWrites.delete(path);
+      throw error;
+    }
+  }
+
+  /**
+   * pathの親フォルダが存在しなければ再帰的に作成する。空のVaultへnotes/sub/file.md
+   * のようなネストしたサーバー側ファイルを初めてダウンロードする際に必要
+   * （createBinary/renameは親フォルダの存在を前提とするため）。
+   */
+  private async ensureParentFolderExists(path: string): Promise<void> {
+    const parent = parentFolderPath(path);
+    if (!parent) return;
+
+    const existing = this.app.vault.getAbstractFileByPath(parent);
+    if (existing instanceof TFolder) return;
+    if (existing) return; // 同名の非フォルダが既に存在する異常系はcreateBinary側のエラーに委ねる
+
+    await this.ensureParentFolderExists(parent);
+    try {
+      await this.app.vault.createFolder(parent);
+    } catch (error) {
+      // 並行するダウンロード（bootstrap.tsのCONCURRENCY等）が同じフォルダを
+      // 既に作成済みの場合は無視する。
+      if (!(this.app.vault.getAbstractFileByPath(parent) instanceof TFolder)) throw error;
+    }
+  }
+
+  /**
    * サーバー側の内容をローカルVaultへ反映する（WebSocket受信・フルスキャン・
    * コンフリクト解決からの復元など、サーバー起点の書き込みで共通して使う）。
+   *
+   * ローカルに同名ファイルが存在し、かつその内容がlocalIndexに記録された
+   * 最後の同期状態と一致しない（=まだアップロードされていないローカルの変更が
+   * ある）場合は、上書きせずconflict-copyへ退避してからサーバー内容を反映する。
+   * options.allowOverwriteDirtyは、呼び出し元が既にconflict-copyを作成済みで
+   * このチェックが不要な場合（upload.ts/bootstrap.tsのコンフリクト解決）に使う。
    */
   async writeServerContent(
     path: string,
     content: ArrayBuffer,
     meta: LocalIndexEntry,
+    options: { allowOverwriteDirty?: boolean } = {},
   ): Promise<void> {
-    this.pendingSelfWrites.add(path);
+    if (!isSafeVaultPath(path)) {
+      console.error('[synclare] refusing to write unsafe path', path);
+      return;
+    }
+
     const existing = this.app.vault.getAbstractFileByPath(path);
+    if (existing instanceof TFile && !options.allowOverwriteDirty) {
+      const localContent = await this.app.vault.readBinary(existing);
+      const localHash = await sha256Hex(localContent);
+      const indexEntry = this.localIndex.get(path);
+      if (!indexEntry || indexEntry.contentHash !== localHash) {
+        await createConflictCopy(this.app.vault, path, localContent, this.settings.deviceName);
+        this.notifyConflict(path);
+      }
+    }
+
     if (existing instanceof TFile) {
-      await this.app.vault.modifyBinary(existing, content);
+      await this.runSelfWrite(path, () => this.app.vault.modifyBinary(existing, content));
     } else {
-      await this.app.vault.createBinary(path, content);
+      await this.ensureParentFolderExists(path);
+      await this.runSelfWrite(path, () => this.app.vault.createBinary(path, content));
     }
     this.localIndex.set(path, meta);
     await this.savePluginData();
@@ -135,10 +206,15 @@ export default class SynclarePlugin extends Plugin {
 
   /** サーバー側の削除をローカルVaultへ反映する（WebSocket受信・フルスキャン共通）。 */
   async deleteLocalFile(path: string): Promise<void> {
-    this.pendingSelfWrites.add(path);
+    if (!isSafeVaultPath(path)) {
+      console.error('[synclare] refusing to delete unsafe path', path);
+      return;
+    }
     const file = this.app.vault.getAbstractFileByPath(path);
     if (file instanceof TFile) {
-      await this.app.vault.delete(file);
+      // ファイルが既に存在しない場合はvault.delete()を呼ばない=deleteイベントも
+      // 発火しないため、その場合はpendingSelfWritesに印を付けない。
+      await this.runSelfWrite(path, () => this.app.vault.delete(file));
     }
     this.localIndex.delete(path);
     await this.savePluginData();
@@ -146,10 +222,16 @@ export default class SynclarePlugin extends Plugin {
 
   /** サーバー側のリネームをローカルVaultへ反映する（WebSocket受信時の他デバイスrename、M8）。 */
   async renameLocalFile(oldPath: string, newPath: string): Promise<void> {
-    this.pendingSelfWrites.add(oldPath);
+    if (!isSafeVaultPath(oldPath) || !isSafeVaultPath(newPath)) {
+      console.error('[synclare] refusing to rename unsafe path', oldPath, newPath);
+      return;
+    }
     const file = this.app.vault.getAbstractFileByPath(oldPath);
     if (file instanceof TFile) {
-      await this.app.vault.rename(file, newPath);
+      // ファイルが既に存在しない場合はvault.rename()を呼ばない=renameイベントも
+      // 発火しないため、その場合はpendingSelfWritesに印を付けない。
+      await this.ensureParentFolderExists(newPath);
+      await this.runSelfWrite(oldPath, () => this.app.vault.rename(file, newPath));
     }
     this.localIndex.rename(oldPath, newPath);
     await this.savePluginData();

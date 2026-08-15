@@ -18,4 +18,11 @@ describe('smoke', () => {
     const res = await callWorker(new Request('https://test.local/unknown'));
     expect(res.status).toBe(404);
   });
+
+  it('returns a structured 400 for a malformed percent-encoded path', async () => {
+    const res = await callWorker(new Request('https://test.local/files/%'));
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBeTruthy();
+  });
 });

@@ -16,6 +16,8 @@ const MAX_BACKOFF_MS = 30000;
  */
 export class WebSocketClient {
   private ws: WebSocket | null = null;
+  /** connect()内、チケット発行（非同期HTTP）中でまだthis.wsをセットできていない期間の二重接続防止用。 */
+  private connecting = false;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
@@ -31,8 +33,8 @@ export class WebSocketClient {
       this.reconnectTimer = null;
       this.reconnectAttempt = 0;
     }
-    if (this.ws !== null) return; // 既に接続済み/接続試行中なら二重接続しない
-    this.connect();
+    if (this.ws !== null || this.connecting) return; // 既に接続済み/接続試行中なら二重接続しない
+    void this.connect();
   }
 
   stop(): void {
@@ -45,11 +47,25 @@ export class WebSocketClient {
     this.ws = null;
   }
 
-  private connect(): void {
+  private async connect(): Promise<void> {
     const api = this.plugin.getApiClient();
     if (!api) return;
 
-    const ws = new WebSocket(api.webSocketUrl());
+    this.connecting = true;
+    let wsUrl: string;
+    try {
+      wsUrl = await api.webSocketUrl();
+    } catch (error) {
+      this.connecting = false;
+      console.error('[synclare] failed to obtain websocket ticket', error);
+      if (!this.stopped) this.scheduleReconnect();
+      return;
+    }
+    this.connecting = false;
+    // チケット発行を待っている間にstop()が呼ばれていた場合、接続を確立しない。
+    if (this.stopped) return;
+
+    const ws = new WebSocket(wsUrl);
     this.ws = ws;
 
     ws.addEventListener('open', () => {
@@ -83,7 +99,7 @@ export class WebSocketClient {
     this.reconnectAttempt += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      this.connect();
+      void this.connect();
     }, delayMs);
   }
 
@@ -101,7 +117,7 @@ export class WebSocketClient {
 
   private async applyRemoteChange(message: FileChangedMessage): Promise<void> {
     if (message.deletedAt) {
-      await this.plugin.deleteLocalFile(message.path);
+      await this.plugin.pathLock.run(message.path, () => this.plugin.deleteLocalFile(message.path));
       return;
     }
 
@@ -110,19 +126,31 @@ export class WebSocketClient {
     // 規定するが、受信側でも同じ考え方を適用し重複ファイル作成を避ける）。
     const existingPath = this.plugin.localIndex.findPathByFileId(message.fileId);
     if (existingPath && existingPath !== message.path) {
-      await this.plugin.renameLocalFile(existingPath, message.path);
+      await this.plugin.pathLock.run(existingPath, () =>
+        this.plugin.renameLocalFile(existingPath, message.path),
+      );
     }
 
-    const current = this.plugin.localIndex.get(message.path);
-    if (current?.versionId === message.versionId) return; // 内容も反映済み
+    // pathごとに直列化することで、同一pathへの複数のWS通知・フルスキャン・
+    // ブートストラップが並行に書き込んで新しい内容を古い内容で上書きする競合を防ぐ。
+    await this.plugin.pathLock.run(message.path, async () => {
+      const current = this.plugin.localIndex.get(message.path);
+      if (current?.versionId === message.versionId) return; // 内容も反映済み
 
-    const api = this.plugin.getApiClient();
-    if (!api) return;
-    const server = await api.getFile(message.path);
-    await this.plugin.writeServerContent(message.path, server.content, {
-      fileId: server.fileId,
-      versionId: server.versionId,
-      contentHash: server.contentHash,
+      const api = this.plugin.getApiClient();
+      if (!api) return;
+      const server = await api.getFile(message.path);
+
+      // ロック取得中〜getFile()完了までの間に、このpathが既に別経路で最新化
+      // されている可能性があるため、書き込み直前に再チェックする。
+      const latest = this.plugin.localIndex.get(message.path);
+      if (latest?.versionId === server.versionId) return;
+
+      await this.plugin.writeServerContent(message.path, server.content, {
+        fileId: server.fileId,
+        versionId: server.versionId,
+        contentHash: server.contentHash,
+      });
     });
   }
 }

@@ -1,19 +1,13 @@
 import type { BootstrapConflict, BootstrapDownloadEntry } from '@synclare/shared';
 import type { TFile } from 'obsidian';
 import { type ApiClient, VersionConflictError } from '../api-client.js';
+import { sha256Hex } from '../hash.js';
 import type SynclarePlugin from '../main.js';
 import { runWithConcurrencyLimit } from './concurrency.js';
 import { createConflictCopy } from './conflict.js';
 
 const BATCH_SIZE = 100;
 const CONCURRENCY = 4;
-
-async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', buffer);
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-}
 
 /**
  * ローカルインデックスに存在するがVault上から消えているpathをサーバーへの削除として
@@ -30,15 +24,17 @@ async function propagateLocalDeletions(
   const knownPaths = plugin.localIndex.paths();
   for (const path of knownPaths) {
     if (currentPaths.has(path)) continue;
-    const entry = plugin.localIndex.get(path);
-    if (!entry) continue;
-    try {
-      await api.deleteFile(path, entry.versionId);
-    } catch (error) {
-      if (!(error instanceof VersionConflictError)) throw error;
-      // サーバー側で既に別の変更が入っていた場合は削除を諦め、突き合わせ結果に委ねる
-    }
-    plugin.localIndex.delete(path);
+    await plugin.pathLock.run(path, async () => {
+      const entry = plugin.localIndex.get(path);
+      if (!entry) return;
+      try {
+        await api.deleteFile(path, entry.versionId);
+      } catch (error) {
+        if (!(error instanceof VersionConflictError)) throw error;
+        // サーバー側で既に別の変更が入っていた場合は削除を諦め、突き合わせ結果に委ねる
+      }
+      plugin.localIndex.delete(path);
+    });
   }
   await plugin.savePluginData();
 }
@@ -62,11 +58,13 @@ async function resolveBootstrapConflict(
   await createConflictCopy(plugin.app.vault, file.path, localContent, plugin.settings.deviceName);
 
   const server = await api.getFile(file.path);
-  await plugin.writeServerContent(file.path, server.content, {
-    fileId: server.fileId,
-    versionId: server.versionId,
-    contentHash: server.contentHash,
-  });
+  // ローカルの変更は直前にconflict-copyへ退避済みのため、ここでの二重チェックは不要。
+  await plugin.writeServerContent(
+    file.path,
+    server.content,
+    { fileId: server.fileId, versionId: server.versionId, contentHash: server.contentHash },
+    { allowOverwriteDirty: true },
+  );
 
   plugin.notifyConflict(file.path);
 }
@@ -136,17 +134,17 @@ export async function runBootstrap(plugin: SynclarePlugin): Promise<void> {
   await runWithConcurrencyLimit(localOnly, CONCURRENCY, async (path) => {
     const file = fileByPath.get(path);
     if (!file) return;
-    await uploadLocalOnly(plugin, api, file);
+    await plugin.pathLock.run(path, () => uploadLocalOnly(plugin, api, file));
   });
 
   await runWithConcurrencyLimit(conflicts, CONCURRENCY, async (conflict) => {
     const file = fileByPath.get(conflict.path);
     if (!file) return;
-    await resolveBootstrapConflict(plugin, api, file);
+    await plugin.pathLock.run(conflict.path, () => resolveBootstrapConflict(plugin, api, file));
   });
 
   await runWithConcurrencyLimit(toDownload, CONCURRENCY, async (entry) => {
-    await downloadServerOnly(plugin, api, entry);
+    await plugin.pathLock.run(entry.path, () => downloadServerOnly(plugin, api, entry));
   });
 
   plugin.lastSyncedAt = serverTime;

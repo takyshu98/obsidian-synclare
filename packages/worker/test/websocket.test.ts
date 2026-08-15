@@ -14,14 +14,85 @@ function waitForMessage(ws: WebSocket): Promise<FileChangedMessage> {
   });
 }
 
-describe('WebSocket /ws', () => {
-  it('rejects a connection with an invalid token', async () => {
+async function issueTicket(token: string): Promise<string> {
+  const res = await callWorker(
+    new Request('https://test.local/ws/ticket', {
+      method: 'POST',
+      headers: deviceHeaders(token),
+    }),
+  );
+  const { ticket } = (await res.json()) as { ticket: string };
+  return ticket;
+}
+
+describe('POST /ws/ticket', () => {
+  it('requires authentication', async () => {
+    const res = await callWorker(new Request('https://test.local/ws/ticket', { method: 'POST' }));
+    expect(res.status).toBe(401);
+  });
+
+  it('issues a ticket for an authenticated device', async () => {
+    const { token } = await createTestVaultAndDevice('ws-ticket-issue');
     const res = await callWorker(
-      new Request('https://test.local/ws?token=invalid-token', {
+      new Request('https://test.local/ws/ticket', {
+        method: 'POST',
+        headers: deviceHeaders(token),
+      }),
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { ticket: string; expiresAt: string };
+    expect(body.ticket).toBeTruthy();
+    expect(body.expiresAt).toBeTruthy();
+  });
+});
+
+describe('WebSocket /ws', () => {
+  it('rejects a connection with no ticket', async () => {
+    const res = await callWorker(
+      new Request('https://test.local/ws', { headers: { Upgrade: 'websocket' } }),
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it('rejects a connection with an invalid ticket', async () => {
+    const res = await callWorker(
+      new Request('https://test.local/ws?ticket=invalid-ticket', {
         headers: { Upgrade: 'websocket' },
       }),
     );
     expect(res.status).toBe(401);
+  });
+
+  it('does not consume the ticket on a non-upgrade request, so it can still be used to connect', async () => {
+    const { token } = await createTestVaultAndDevice('ws-ticket-non-upgrade');
+    const ticket = await issueTicket(token);
+
+    const notUpgrade = await callWorker(new Request(`https://test.local/ws?ticket=${ticket}`));
+    expect(notUpgrade.status).toBe(426);
+
+    const upgrade = await callWorker(
+      new Request(`https://test.local/ws?ticket=${ticket}`, { headers: { Upgrade: 'websocket' } }),
+    );
+    expect(upgrade.status).toBe(101);
+    upgrade.webSocket?.accept();
+    upgrade.webSocket?.close();
+  });
+
+  it('rejects reusing the same ticket twice', async () => {
+    const { token } = await createTestVaultAndDevice('ws-ticket-reuse');
+    const ticket = await issueTicket(token);
+
+    const first = await callWorker(
+      new Request(`https://test.local/ws?ticket=${ticket}`, { headers: { Upgrade: 'websocket' } }),
+    );
+    expect(first.status).toBe(101);
+    first.webSocket?.accept();
+    first.webSocket?.close();
+
+    const second = await callWorker(
+      new Request(`https://test.local/ws?ticket=${ticket}`, { headers: { Upgrade: 'websocket' } }),
+    );
+    expect(second.status).toBe(401);
   });
 
   it('broadcasts file_changed to other connected devices but not the originating device', async () => {
@@ -35,11 +106,14 @@ describe('WebSocket /ws', () => {
     );
     const { token: tokenB } = (await deviceBRes.json()) as { token: string };
 
+    const ticketA = await issueTicket(tokenA);
+    const ticketB = await issueTicket(tokenB);
+
     const resA = await callWorker(
-      new Request(`https://test.local/ws?token=${tokenA}`, { headers: { Upgrade: 'websocket' } }),
+      new Request(`https://test.local/ws?ticket=${ticketA}`, { headers: { Upgrade: 'websocket' } }),
     );
     const resB = await callWorker(
-      new Request(`https://test.local/ws?token=${tokenB}`, { headers: { Upgrade: 'websocket' } }),
+      new Request(`https://test.local/ws?ticket=${ticketB}`, { headers: { Upgrade: 'websocket' } }),
     );
     expect(resA.status).toBe(101);
     expect(resB.status).toBe(101);

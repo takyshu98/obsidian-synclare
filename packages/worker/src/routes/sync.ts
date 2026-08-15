@@ -13,6 +13,7 @@ import {
 import { authenticateDevice } from '../auth.js';
 import {
   clearBootstrapSession,
+  getCurrentD1Timestamp,
   getFileVersionsByIds,
   getFilesByPaths,
   listChangesSince,
@@ -114,7 +115,10 @@ export const bootstrapCompleteHandler: RouteHandler = async (request, env) => {
 
   await clearBootstrapSession(env.DB, sessionId);
 
-  const response: BootstrapCompleteResponse = { toDownload, serverTime: new Date().toISOString() };
+  // syncChangesHandlerと同じ理由（クロックスキュー回避）で、次回の/sync/changes?since=の
+  // 基準時刻はWorkerランタイムの時計ではなくD1自身の時計から取得する。
+  const serverTime = await getCurrentD1Timestamp(env.DB);
+  const response: BootstrapCompleteResponse = { toDownload, serverTime };
   return json(response);
 };
 
@@ -126,7 +130,14 @@ export const syncChangesHandler: RouteHandler = async (request, env) => {
   const since = url.searchParams.get('since');
   if (!since) return jsonError('since query parameter required', 400);
 
-  const files = await listChangesSince(env.DB, device.vaultId, since);
+  // クエリ実行前に基準時刻を確定させる。この時刻をupdated_atの上限にもレスポンスの
+  // serverTimeにも使うことで、クエリ実行中〜レスポンス返却までの間に発生した更新が
+  // 「今回にも次回のsinceにも含まれず取りこぼされる」事態を防ぐ（5節step5・3.11節）。
+  // updated_atはD1側のstrftime('now')で生成されるため、highWaterも同じD1の時計から
+  // 取得する（Workerランタイムの時計と混在させると、クロックスキューにより
+  // 同じ取りこぼしが再発しうる）。
+  const highWater = await getCurrentD1Timestamp(env.DB);
+  const files = await listChangesSince(env.DB, device.vaultId, since, highWater);
   const versionIds = files
     .map((file) => file.currentVersionId)
     .filter((id): id is string => id !== null);
@@ -148,7 +159,7 @@ export const syncChangesHandler: RouteHandler = async (request, env) => {
 
   const response: SyncChangesResponse = {
     files: changeEntries,
-    serverTime: new Date().toISOString(),
+    serverTime: highWater,
   };
   return json(response);
 };

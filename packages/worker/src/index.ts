@@ -13,7 +13,7 @@ import {
   bootstrapStartHandler,
   syncChangesHandler,
 } from './routes/sync.js';
-import { websocketHandler } from './routes/ws.js';
+import { websocketHandler, wsTicketHandler } from './routes/ws.js';
 
 export { VaultRoom } from './durable-objects/VaultRoom.js';
 
@@ -30,10 +30,21 @@ const router = new Router()
   .post('/sync/bootstrap/batch', bootstrapBatchHandler)
   .post('/sync/bootstrap/complete', bootstrapCompleteHandler)
   .get('/sync/changes', syncChangesHandler)
+  .post('/ws/ticket', wsTicketHandler)
   .get('/ws', websocketHandler);
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    return router.handle(request, env, ctx);
+    try {
+      return await router.handle(request, env, ctx);
+    } catch (error) {
+      // 各ハンドラ内の想定外エラー（DB/ストレージ障害等）が構造化されていない
+      // ランタイムエラーとしてクライアントに漏れないよう、ここで一括して捕捉する。
+      console.error('[synclare] unhandled error', error);
+      return new Response(JSON.stringify({ error: 'internal server error' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      });
+    }
   },
 };

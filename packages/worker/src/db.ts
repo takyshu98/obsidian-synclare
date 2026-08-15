@@ -111,6 +111,45 @@ export async function revokeDevice(db: D1Database, deviceId: string): Promise<bo
   return (result.meta.changes ?? 0) > 0;
 }
 
+/**
+ * WebSocket接続用の短命ワンタイムチケットを発行する（セキュリティレビュー指摘対応:
+ * デバイストークン自体をURLクエリに載せない）。ついでに同一デバイスの期限切れ
+ * チケットを掃除し、使われないチケットが溜まり続けないようにする。
+ */
+export async function createWsTicket(
+  db: D1Database,
+  params: { id: string; deviceId: string; expiresAt: string },
+): Promise<void> {
+  await db.batch([
+    db
+      .prepare(
+        "DELETE FROM ws_tickets WHERE device_id = ? AND expires_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+      )
+      .bind(params.deviceId),
+    db
+      .prepare('INSERT INTO ws_tickets (id, device_id, expires_at) VALUES (?, ?, ?)')
+      .bind(params.id, params.deviceId, params.expiresAt),
+  ]);
+}
+
+/**
+ * チケットを検証・消費し、紐づくdeviceIdを返す。存在しない・期限切れ・使用済みの
+ * 場合はnull。「検証→消費済みにする」を単一のUPDATE...RETURNINGでアトミックに行うため、
+ * 同じチケットが二重に使われることもない。
+ */
+export async function consumeWsTicket(db: D1Database, ticketId: string): Promise<string | null> {
+  const row = await db
+    .prepare(
+      `UPDATE ws_tickets
+       SET used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE id = ? AND used_at IS NULL AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       RETURNING device_id`,
+    )
+    .bind(ticketId)
+    .first<{ device_id: string }>();
+  return row ? row.device_id : null;
+}
+
 export async function getFileByPath(
   db: D1Database,
   vaultId: string,
@@ -143,36 +182,37 @@ export async function getFileVersionById(
 }
 
 /**
- * 新しいfile_versions行を追加し、files行を作成/更新する（同一fileIdであれば新規/既存いずれも可）。
- * files.path のUNIQUE制約(vault_id, path)を使ったUPSERTで、新規作成とリバイブ（ソフトデリートからの復活）
- * を同じ経路で処理する。
+ * PUT /files/*path 用のアトミック操作。「files行のUPSERT（バージョン一致チェック付き）」と
+ * 「file_versions行の追加」を1回のdb.batch()（=1トランザクション）にまとめる。
+ *
+ * 2番目の文はINSERT...SELECTになっており、files.current_version_idが「これから追加する
+ * versionId」と一致する行からfile_idを引く形になっている。1番目のUPSERTがWHERE句の不一致で
+ * 不成立だった場合、current_version_idはこの新しいversionIdにならないため、2番目の文は
+ * 自動的に0行挿入となる。これにより、
+ *   - files.current_version_idが新しいバージョンを指しているのにfile_versions行がまだ
+ *     存在しない中間状態が、db.batch()の外（GET・フルスキャン等）から観測されることも、
+ *   - 競合（不成立）時に孤立したfile_versions行が残ることも
+ * 両方防ぐ。files.path のUNIQUE制約(vault_id, path)を使ったUPSERTなので、新規作成と
+ * リバイブ（ソフトデリートからの復活）も同じ経路で処理する（3.3節・3.4節・4章）。
+ *
+ * ソフトデリート済みの行はcurrent_version_idがクリアされないまま残る（softDeleteFileIfVersionMatches
+ * 参照）。そのため、expectedVersionIdを持たない（=クライアントがローカルインデックスを持たない）
+ * リバイブについては、current_version_idの値に関わらずdeleted_atが立っていれば許可する。
  */
-export async function insertFileVersionAndUpdateFile(
+export async function putFileVersionIfVersionMatches(
   db: D1Database,
   params: {
     fileId: string;
     vaultId: string;
     path: string;
     versionId: string;
+    expectedVersionId: string | null;
     r2Key: string;
     contentHash: string;
     size: number;
     deviceId: string;
   },
-): Promise<{ file: FileRecord; version: FileVersionRecord }> {
-  const insertVersion = db
-    .prepare(
-      'INSERT INTO file_versions (id, file_id, r2_key, content_hash, size, device_id) VALUES (?, ?, ?, ?, ?, ?) RETURNING *',
-    )
-    .bind(
-      params.versionId,
-      params.fileId,
-      params.r2Key,
-      params.contentHash,
-      params.size,
-      params.deviceId,
-    );
-
+): Promise<FileVersionRecord | null> {
   const upsertFile = db
     .prepare(
       `INSERT INTO files (id, vault_id, path, current_version_id, deleted_at, updated_at)
@@ -181,40 +221,82 @@ export async function insertFileVersionAndUpdateFile(
          current_version_id = excluded.current_version_id,
          deleted_at = NULL,
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE (? IS NULL AND files.deleted_at IS NOT NULL) OR files.current_version_id IS ?`,
+    )
+    .bind(
+      params.fileId,
+      params.vaultId,
+      params.path,
+      params.versionId,
+      params.expectedVersionId,
+      params.expectedVersionId,
+    );
+
+  const insertVersionIfApplied = db
+    .prepare(
+      `INSERT INTO file_versions (id, file_id, r2_key, content_hash, size, device_id)
+       SELECT ?, id, ?, ?, ?, ?
+       FROM files
+       WHERE vault_id = ? AND path = ? AND current_version_id = ?
        RETURNING *`,
     )
-    .bind(params.fileId, params.vaultId, params.path, params.versionId);
+    .bind(
+      params.versionId,
+      params.r2Key,
+      params.contentHash,
+      params.size,
+      params.deviceId,
+      params.vaultId,
+      params.path,
+      params.versionId,
+    );
 
-  // files行を先に作成/更新してから file_versions を挿入する。
-  // file_versions.file_id は files(id) を参照するFK制約があるため、
-  // 参照先が先に存在している必要がある（files.current_version_idにはFK制約を付けていないため逆順は不可）。
-  const batchResults = await db.batch<Record<string, unknown>>([upsertFile, insertVersion]);
-  const fileRow = batchResults[0]?.results[0];
+  const batchResults = await db.batch<Record<string, unknown>>([
+    upsertFile,
+    insertVersionIfApplied,
+  ]);
   const versionRow = batchResults[1]?.results[0];
-  if (!versionRow || !fileRow) throw new Error('failed to write file version');
-  return { file: rowToFile(fileRow), version: rowToFileVersion(versionRow) };
+  return versionRow ? rowToFileVersion(versionRow) : null;
 }
 
-export async function softDeleteFile(db: D1Database, fileId: string): Promise<FileRecord | null> {
+/**
+ * 楽観的並行性制御つきのソフトデリート。expectedVersionIdがnullの場合は
+ * バージョンチェックをスキップする（deleteFileHandlerの既存挙動を維持）。
+ */
+export async function softDeleteFileIfVersionMatches(
+  db: D1Database,
+  fileId: string,
+  expectedVersionId: string | null,
+): Promise<FileRecord | null> {
   const row = await db
     .prepare(
-      "UPDATE files SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? RETURNING *",
+      `UPDATE files
+       SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE id = ? AND deleted_at IS NULL AND (? IS NULL OR current_version_id IS ?)
+       RETURNING *`,
     )
-    .bind(fileId)
+    .bind(fileId, expectedVersionId, expectedVersionId)
     .first<Record<string, unknown>>();
   return row ? rowToFile(row) : null;
 }
 
-export async function renameFile(
+/**
+ * 楽観的並行性制御つきのリネーム。expectedVersionIdがnullの場合はバージョン
+ * チェックをスキップする。宛先pathが並行に埋まった場合はUNIQUE(vault_id, path)
+ * 制約違反として例外を投げる（呼び出し側でハンドリングする）。
+ */
+export async function renameFileIfVersionMatches(
   db: D1Database,
-  fileId: string,
-  newPath: string,
+  params: { fileId: string; newPath: string; expectedVersionId: string | null },
 ): Promise<FileRecord | null> {
   const row = await db
     .prepare(
-      "UPDATE files SET path = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? RETURNING *",
+      `UPDATE files
+       SET path = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE id = ? AND deleted_at IS NULL AND (? IS NULL OR current_version_id IS ?)
+       RETURNING *`,
     )
-    .bind(newPath, fileId)
+    .bind(params.newPath, params.fileId, params.expectedVersionId, params.expectedVersionId)
     .first<Record<string, unknown>>();
   return row ? rowToFile(row) : null;
 }
@@ -295,15 +377,39 @@ export async function clearBootstrapSession(db: D1Database, sessionId: string): 
   await db.prepare('DELETE FROM bootstrap_seen_paths WHERE session_id = ?').bind(sessionId).run();
 }
 
-/** 5節step5・3.11節: updated_at基準の差分フルスキャン（ソフトデリートも含む）。 */
+/**
+ * D1（SQLite）自身の現在時刻を取得する。files.updated_atは常にD1側のstrftime('now')で
+ * 生成されるため、差分フルスキャンの高水位カーソルにもWorkerランタイムの時計
+ * （Date.now()）ではなくこちらを使う必要がある。時計のソースが揃っていないと、
+ * 両者のわずかなズレによって「D1上ではhighWater以前のupdated_atになったが、
+ * 実際にはhighWater取得後にコミットされた変更」が今回・次回のどちらのスキャンにも
+ * 含まれず永久に取りこぼされる可能性がある（5節step5・3.11節）。
+ */
+export async function getCurrentD1Timestamp(db: D1Database): Promise<string> {
+  const row = await db
+    .prepare("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AS now")
+    .first<{ now: string }>();
+  if (!row) throw new Error('failed to read D1 clock');
+  return row.now;
+}
+
+/**
+ * 5節step5・3.11節: updated_at基準の差分フルスキャン（ソフトデリートも含む）。
+ * untilは呼び出し側がクエリ実行前に確定させた高水位時刻。updated_at <= untilで
+ * 上限を揃えることで、クエリ実行中〜レスポンス生成までの間に発生した更新が
+ * 次回のsinceに含まれず取りこぼされる（updated_at <= 次回since になってしまう）事態を防ぐ。
+ */
 export async function listChangesSince(
   db: D1Database,
   vaultId: string,
   since: string,
+  until: string,
 ): Promise<FileRecord[]> {
   const { results } = await db
-    .prepare('SELECT * FROM files WHERE vault_id = ? AND updated_at > ? ORDER BY updated_at ASC')
-    .bind(vaultId, since)
+    .prepare(
+      'SELECT * FROM files WHERE vault_id = ? AND updated_at > ? AND updated_at <= ? ORDER BY updated_at ASC',
+    )
+    .bind(vaultId, since, until)
     .all<Record<string, unknown>>();
   return results.map(rowToFile);
 }

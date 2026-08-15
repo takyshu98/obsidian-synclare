@@ -59,8 +59,9 @@ export async function authenticateTokenValue(
 
 /**
  * Authorization: Bearer ヘッダからデバイストークンを検証する（通常のHTTP API用）。
- * グローバルWebSocket APIはカスタムヘッダを送れないため、WS接続時はクエリパラメータで
- * トークンを渡し authenticateTokenValue を直接使う（routes/ws.ts参照）。
+ * WebSocket接続自体はグローバルWebSocket APIがカスタムヘッダを送れないため、
+ * デバイストークンを直接使わず短命チケット（POST /ws/ticket、この関数で認証）
+ * 経由にしている（routes/ws.ts参照）。
  */
 export async function authenticateDevice(request: Request, env: Env): Promise<DeviceRecord | null> {
   const token = extractBearerToken(request);

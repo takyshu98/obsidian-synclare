@@ -183,6 +183,15 @@ export interface SyncChangesResponse {
   serverTime: string;
 }
 
+// WebSocketチケットAPI（POST /ws/ticket）
+
+export interface WsTicketResponse {
+  /** WS接続時に ?ticket= として渡す一度きりのID。 */
+  ticket: string;
+  /** チケットの有効期限（ISO8601）。 */
+  expiresAt: string;
+}
+
 // Durable Object WebSocketメッセージ（VaultRoomからのブロードキャスト）
 
 export interface FileChangedMessage {

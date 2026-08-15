@@ -19,20 +19,30 @@ export async function runFullScan(plugin: SynclarePlugin): Promise<void> {
   const response = await api.syncChanges(since);
 
   for (const entry of response.files) {
-    if (entry.deletedAt) {
-      await plugin.deleteLocalFile(entry.path);
-      continue;
-    }
+    // pathごとに直列化することで、同一pathに対するWebSocket受信・アップロード等との
+    // 競合（新しい内容が古い内容に上書きされる）を防ぐ。
+    await plugin.pathLock.run(entry.path, async () => {
+      if (entry.deletedAt) {
+        await plugin.deleteLocalFile(entry.path);
+        return;
+      }
 
-    const local = plugin.localIndex.get(entry.path);
-    if (local?.versionId === entry.versionId) continue; // 既に反映済み
-    if (!entry.versionId) continue; // currentVersionIdを持たない不整合な行は無視
+      const local = plugin.localIndex.get(entry.path);
+      if (local?.versionId === entry.versionId) return; // 既に反映済み
+      if (!entry.versionId) return; // currentVersionIdを持たない不整合な行は無視
 
-    const server = await api.getFile(entry.path);
-    await plugin.writeServerContent(entry.path, server.content, {
-      fileId: server.fileId,
-      versionId: server.versionId,
-      contentHash: server.contentHash,
+      const server = await api.getFile(entry.path);
+
+      // ロック取得中〜getFile()完了までの間に、このpathが既に別経路で最新化
+      // されている可能性があるため、書き込み直前に再チェックする。
+      const latest = plugin.localIndex.get(entry.path);
+      if (latest?.versionId === server.versionId) return;
+
+      await plugin.writeServerContent(entry.path, server.content, {
+        fileId: server.fileId,
+        versionId: server.versionId,
+        contentHash: server.contentHash,
+      });
     });
   }
 

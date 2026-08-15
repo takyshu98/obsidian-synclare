@@ -13,6 +13,7 @@ import {
   type RenameFileResponse,
   type SyncChangesResponse,
   type VersionConflictResponse,
+  type WsTicketResponse,
 } from '@synclare/shared';
 import { requestUrl } from 'obsidian';
 
@@ -49,8 +50,29 @@ export class ApiClient {
     private readonly token: string,
   ) {}
 
+  /**
+   * サーバーURLをパースし、末尾スラッシュの有無やhttp/httpsであることを検証する。
+   * 設定タブ側の正規化（trim + 末尾スラッシュ1つ除去）だけでは`httpx://...`のような
+   * 不正な値や複数の末尾スラッシュを弾けないため、実際に使う箇所でnew URL()により
+   * 厳密に検証する。
+   */
+  private normalizedBaseUrl(): URL {
+    let parsed: URL;
+    try {
+      parsed = new URL(this.serverUrl);
+    } catch {
+      throw new Error(`invalid server URL: ${this.serverUrl}`);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`server URL must use http or https: ${this.serverUrl}`);
+    }
+    return parsed;
+  }
+
   private url(path: string): string {
-    return `${this.serverUrl}${path}`;
+    const base = this.normalizedBaseUrl();
+    const basePath = base.pathname === '/' ? '' : base.pathname.replace(/\/+$/, '');
+    return `${base.origin}${basePath}${path}`;
   }
 
   private authHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -91,12 +113,15 @@ export class ApiClient {
     if (response.status >= 400) {
       throw new Error(`GET /files/${path} failed: ${response.status}`);
     }
-    return {
-      content: response.arrayBuffer,
-      fileId: getHeader(response.headers, HEADER_FILE_ID) ?? '',
-      versionId: getHeader(response.headers, HEADER_VERSION_ID) ?? '',
-      contentHash: getHeader(response.headers, HEADER_CONTENT_HASH) ?? '',
-    };
+    const fileId = getHeader(response.headers, HEADER_FILE_ID);
+    const versionId = getHeader(response.headers, HEADER_VERSION_ID);
+    const contentHash = getHeader(response.headers, HEADER_CONTENT_HASH);
+    // 必須メタデータヘッダが欠落したレスポンスを空文字列で黙って受け入れると、
+    // localIndexが空のfileId/versionIdで汚染され、以降の同期判定が壊れる。
+    if (!fileId || !versionId || !contentHash) {
+      throw new Error(`GET /files/${path} succeeded but response metadata headers are missing`);
+    }
+    return { content: response.arrayBuffer, fileId, versionId, contentHash };
   }
 
   async deleteFile(path: string, expectedVersionId: string | null): Promise<DeleteFileResponse> {
@@ -118,14 +143,29 @@ export class ApiClient {
     return response.json as DeleteFileResponse;
   }
 
-  async renameFile(path: string, newPath: string): Promise<RenameFileResponse> {
+  async renameFile(
+    path: string,
+    newPath: string,
+    expectedVersionId: string | null,
+  ): Promise<RenameFileResponse> {
+    const headers = this.authHeaders({
+      'Content-Type': 'application/json',
+      ...(expectedVersionId ? { [HEADER_EXPECTED_VERSION_ID]: expectedVersionId } : undefined),
+    });
     const response = await requestUrl({
       url: this.url(`/files/${encodePath(path)}`),
       method: 'PATCH',
-      headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+      headers,
       body: JSON.stringify({ newPath }),
       throw: false,
     });
+    if (response.status === 409) {
+      const body = response.json as VersionConflictResponse | { error: string };
+      if (body.error === 'version_conflict') {
+        throw new VersionConflictError(body as VersionConflictResponse);
+      }
+      throw new Error(`PATCH /files/${path} failed: destination path already exists`);
+    }
     if (response.status >= 400) {
       throw new Error(`PATCH /files/${path} failed: ${response.status}`);
     }
@@ -186,10 +226,34 @@ export class ApiClient {
     return response.json as SyncChangesResponse;
   }
 
-  /** WebSocket接続URL。globalのWebSocketはカスタムヘッダを送れないためトークンはクエリに含める。 */
-  webSocketUrl(): string {
-    const wsBase = this.serverUrl.replace(/^http/, 'ws');
-    return `${wsBase}/ws?token=${encodeURIComponent(this.token)}`;
+  /**
+   * WS接続用の短命ワンタイムチケットを発行する（Authorization: Bearerで認証できる
+   * 通常のHTTPリクエスト）。
+   */
+  async issueWebSocketTicket(): Promise<WsTicketResponse> {
+    const response = await requestUrl({
+      url: this.url('/ws/ticket'),
+      method: 'POST',
+      headers: this.authHeaders(),
+      throw: false,
+    });
+    if (response.status >= 400) {
+      throw new Error(`POST /ws/ticket failed: ${response.status}`);
+    }
+    return response.json as WsTicketResponse;
+  }
+
+  /**
+   * WebSocket接続URL。globalのWebSocketはカスタムヘッダを送れないため認証情報は
+   * クエリに含める必要があるが、デバイストークン自体はログ・プロキシ等に残るリスクが
+   * あるため載せない。代わりに事前にHTTPで発行した短命・一度きりのチケットを使う。
+   */
+  async webSocketUrl(): Promise<string> {
+    const { ticket } = await this.issueWebSocketTicket();
+    const base = this.normalizedBaseUrl();
+    const wsProtocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
+    const basePath = base.pathname === '/' ? '' : base.pathname.replace(/\/+$/, '');
+    return `${wsProtocol}//${base.host}${basePath}/ws?ticket=${encodeURIComponent(ticket)}`;
   }
 
   /**

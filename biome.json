@@ -7,7 +7,7 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "ignore": ["dist", "node_modules", "*.min.js"]
+    "ignore": ["dist", "node_modules", "*.min.js", "main.js"]
   },
   "formatter": {
     "enabled": true,
