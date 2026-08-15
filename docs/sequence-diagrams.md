@@ -1,6 +1,6 @@
 # Workerエンドポイントの呼び出しフロー
 
-`packages/worker/src/routes/*.ts`・`VaultRoom.ts`・`packages/plugin/src/sync/*.ts`の実装に基づく、代表的な4つの呼び出しフローをMermaidシーケンス図でまとめる。
+`packages/worker/src/routes/*.ts`・`VaultRoom.ts`・`packages/plugin/src/sync/*.ts`の実装に基づく、代表的な呼び出しフローをMermaidシーケンス図でまとめる。
 
 ## 1. プロビジョニング（Vault・デバイス登録）
 
@@ -25,9 +25,38 @@ sequenceDiagram
     Worker-->>Admin: 201 {deviceId, token}<br/>※平文tokenはこの応答のみ
 ```
 
-## 2. 通常のライブ同期（PUT → WebSocketブロードキャスト）
+## 2. WebSocket接続の確立
 
-DeviceBは事前に`GET /ws?token=...`でWebSocket接続済みという前提。
+`main.ts`の`WebSocketClient.start()`（プラグイン起動時・モバイルのフォアグラウンド復帰時）で開始される。グローバルWebSocket APIはカスタムヘッダを送れないため、認証トークンはクエリパラメータで渡す（`routes/ws.ts`のコメント参照）。
+
+```mermaid
+sequenceDiagram
+    participant B as DeviceB（プラグイン）
+    participant Worker as Worker (routes/ws.ts)
+    participant DO as VaultRoom (Durable Object)
+
+    Note over B: WebSocketClient.start()
+    B->>Worker: GET /ws?token=tokenB<br/>Upgrade: websocket
+    Worker->>Worker: authenticateTokenValue(tokenB)
+    alt トークン不正
+        Worker-->>B: 401 unauthorized
+    else Upgradeヘッダなし
+        Worker-->>B: 426 expected websocket upgrade
+    else トークン正当 かつ Upgrade: websocket
+        Worker->>Worker: env.VAULT_ROOM.idFromName(vaultId)でスタブ取得
+        Worker->>DO: fetch(request)<br/>X-Device-Id ヘッダを付与して転送
+        DO->>DO: new WebSocketPair()
+        DO->>DO: ctx.acceptWebSocket(server, [deviceId])<br/>（Hibernation API）
+        DO->>DO: server.serializeAttachment({deviceId})<br/>（ブロードキャスト時の発生源除外用）
+        DO-->>Worker: 101 Switching Protocols<br/>(Response.webSocket = client)
+        Worker-->>B: 101 Switching Protocols
+        Note over B,DO: WebSocket確立。以降は双方向のフレームのみ<br/>（HTTPリクエスト/レスポンスのやり取りではない）
+    end
+```
+
+## 3. 接続中のライブ同期（PUT → WebSocketブロードキャスト）
+
+DeviceBは前段（2.）で接続済みという前提。
 
 ```mermaid
 sequenceDiagram
@@ -46,8 +75,9 @@ sequenceDiagram
     Worker->>R2: PUT vaultId/fileId/v2（本文）
     Worker->>D1: INSERT file_versions / UPDATE files
     Worker->>DO: broadcastFileChanged({path, versionId:v2, deviceId:A})
+    DO->>DO: ctx.getWebSockets()を走査し<br/>attachment.deviceId===A のソケットは除外
+    DO--)B: WebSocketフレーム送信: file_changed
     Worker-->>A: 201 {fileId, versionId:v2, contentHash}
-    DO->>B: WebSocket push: file_changed
     B->>B: localIndexのversionIdと不一致→未反映と判断
     B->>Worker: GET /files/note.md<br/>Bearer tokenB
     Worker->>D1: SELECT files / file_versions
@@ -57,11 +87,42 @@ sequenceDiagram
     B->>B: writeServerContent()でローカルVaultへ書き込み
 ```
 
-`broadcastFileChanged`は発生源（DeviceA）を除外して送るため、AにはWS通知は届かない（自己エコー防止）。
+`broadcastFileChanged`は発生源（DeviceA）を除外して送るため、AにはWSフレームは届かない（自己エコー防止）。DeviceA自身のPUTへのレスポンス（201）とDeviceBへのWSブロードキャストは並行して行われる。
 
-## 3. 起動時ブートストラップ（3.8節の全件突き合わせ）
+## 4. WebSocket切断・再接続（exponential backoff）
 
-プラグイン起動・フォアグラウンド復帰のたびに走るフロー。
+`sync/websocket-client.ts`の実装。ネットワーク切断・Durable Objectのeviction等でいつでも起こり得る。
+
+```mermaid
+sequenceDiagram
+    participant B as DeviceB
+    participant Worker as Worker (routes/ws.ts)
+    participant DO as VaultRoom
+
+    Note over B,DO: 何らかの理由で接続が切れる
+    DO--xB: close event
+    B->>B: ws.addEventListener('close')<br/>→ scheduleReconnect()
+    Note over B: 1秒後にリトライ（INITIAL_BACKOFF_MS）
+    B->>Worker: GET /ws?token=tokenB（再接続試行1）
+    Worker--xB: 失敗（ネットワーク未回復等）
+    B->>B: scheduleReconnect()<br/>次は2秒後（バックオフ倍加、上限30秒）
+    Note over B: 2秒後にリトライ
+    B->>Worker: GET /ws?token=tokenB（再接続試行2）
+    Worker->>DO: fetch(...)（2.と同じ確立フロー）
+    DO-->>B: 101 Switching Protocols
+    B->>B: open イベント: reconnectAttempt を 0 にリセット
+    B->>B: hasConnectedBefore=true なので<br/>plugin.runFullScan() を実行（3.11節）
+    B->>Worker: GET /sync/changes?since=lastSyncedAt
+    Worker->>D1: SELECT files WHERE vault_id=? AND updated_at > ?
+    Worker-->>B: {files:[...], serverTime}
+    B->>B: 差分があった各ファイルをGET /files/*で取得し反映
+```
+
+「再接続後は必ずフルスキャンする」のは、切断中に届いたはずのブロードキャストを取りこぼしている可能性があるため（3.11節）。
+
+## 5. 起動時ブートストラップ（3.8節の全件突き合わせ）
+
+プラグイン起動・モバイルのフォアグラウンド復帰のたびに走るフロー（WebSocket接続とは独立に、`main.ts`の`onLayoutReady`/`visibilitychange`から呼ばれる）。
 
 ```mermaid
 sequenceDiagram
@@ -94,7 +155,7 @@ sequenceDiagram
     end
 ```
 
-## 4. コンフリクト発生時（409）
+## 6. コンフリクト発生時（409）
 
 ```mermaid
 sequenceDiagram
@@ -115,4 +176,5 @@ sequenceDiagram
 
 ## 補足
 
-2〜4のいずれも認証は`authenticateDevice()`（Bearerトークン→D1の`token_hash`照合）を経由しており、1のみ`verifyAdminSecret()`（`ADMIN_SECRET`との定数時間比較）という別経路になっている。この2系統の認証がすべてのエンドポイントの入り口。
+- 1のみ`verifyAdminSecret()`（`ADMIN_SECRET`との定数時間比較）で認証し、2〜6はすべて`authenticateDevice()`/`authenticateTokenValue()`（Bearerトークン→D1の`token_hash`照合）を経由する。この2系統の認証がすべてのエンドポイントの入り口。
+- WebSocket（2〜4）はデスクトップは常時、モバイルはフォアグラウンド中のみ有効（`main.ts`参照）。バックグラウンド遷移時はDeviceB側から能動的に切断し、再接続はしない。
