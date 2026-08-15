@@ -13,7 +13,8 @@ pnpm workspacesによるモノレポ。
 | `packages/plugin` | Obsidianプラグイン（デスクトップ/モバイル共通コード） |
 
 実装の進め方・マイルストーンは [plans/expressive-roaming-graham.md](./plans/expressive-roaming-graham.md) を参照。
-Workerエンドポイントの呼び出しフロー（シーケンス図）は [docs/sequence-diagrams.md](./docs/sequence-diagrams.md) を参照。
+Workerエンドポイントの呼び出しフロー（シーケンス図）は [docs/sequence-diagrams.md](./docs/sequence-diagrams.md)、
+プラグイン内部の呼び出しフロー（シーケンス図）は [docs/plugin-sequence-diagrams.md](./docs/plugin-sequence-diagrams.md) を参照。
 
 ## 前提
 
