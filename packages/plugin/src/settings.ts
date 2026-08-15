@@ -1,4 +1,4 @@
-import { type App, PluginSettingTab, Setting } from 'obsidian';
+import { type App, Notice, PluginSettingTab, Setting } from 'obsidian';
 import type SynclarePlugin from './main.js';
 
 export interface SynclareSettings {
@@ -69,5 +69,39 @@ export class SynclareSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
           }),
       );
+
+    new Setting(containerEl)
+      .setName('接続確認')
+      .setDesc(
+        '入力したサーバーURL・デバイストークンで実際にWorkerへ接続できるか確認します。' +
+          '入力内容は変更するたびに自動保存されているので、このボタンは疎通確認専用です。',
+      )
+      .addButton((button) =>
+        button.setButtonText('接続を確認').onClick(async () => {
+          button.setDisabled(true).setButtonText('確認中...');
+          try {
+            await this.testConnection();
+          } finally {
+            button.setDisabled(false).setButtonText('接続を確認');
+          }
+        }),
+      );
+  }
+
+  private async testConnection(): Promise<void> {
+    if (!this.plugin.settings.serverUrl || !this.plugin.settings.token) {
+      new Notice('サーバーURLとデバイストークンを入力してください。');
+      return;
+    }
+    const api = this.plugin.getApiClient();
+    if (!api) return;
+
+    try {
+      await api.testConnection();
+      new Notice('✅ 接続を確認できました。');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '接続確認に失敗しました。';
+      new Notice(`❌ ${message}`);
+    }
   }
 }

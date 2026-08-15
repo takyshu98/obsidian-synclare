@@ -186,9 +186,36 @@ export class ApiClient {
     return response.json as SyncChangesResponse;
   }
 
-  /** WebSocket接続URL（デスクトップのみ、3.2節）。globalのWebSocketはカスタムヘッダを送れないためトークンはクエリに含める。 */
+  /** WebSocket接続URL。globalのWebSocketはカスタムヘッダを送れないためトークンはクエリに含める。 */
   webSocketUrl(): string {
     const wsBase = this.serverUrl.replace(/^http/, 'ws');
     return `${wsBase}/ws?token=${encodeURIComponent(this.token)}`;
+  }
+
+  /**
+   * 設定タブの「接続を確認」ボタン用。サーバーURL・トークンが実際に機能するかを
+   * 軽量なエンドポイント（/sync/changes）への疎通で確認する。失敗時は原因を
+   * 区別できるメッセージを持つErrorを投げる。
+   */
+  async testConnection(): Promise<void> {
+    let response: Awaited<ReturnType<typeof requestUrl>>;
+    try {
+      response = await requestUrl({
+        url: this.url('/sync/changes?since=1970-01-01T00:00:00.000Z'),
+        method: 'GET',
+        headers: this.authHeaders(),
+        throw: false,
+      });
+    } catch {
+      throw new Error('サーバーに接続できませんでした。サーバーURLを確認してください。');
+    }
+    if (response.status === 401) {
+      throw new Error(
+        '認証に失敗しました。デバイストークンが正しいか、失効していないか確認してください。',
+      );
+    }
+    if (response.status >= 400) {
+      throw new Error(`予期しないエラーが発生しました（HTTP ${response.status}）`);
+    }
   }
 }
