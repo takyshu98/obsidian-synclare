@@ -1,7 +1,10 @@
+import type { VersionConflictResponse } from '@synclare/shared';
 import { type TAbstractFile, TFile } from 'obsidian';
 import { type ApiClient, VersionConflictError } from '../api-client.js';
+import { sha256Hex } from '../hash.js';
 import type SynclarePlugin from '../main.js';
-import { createConflictCopy } from './conflict.js';
+import { createConflictCopy, logConflictCopy } from './conflict.js';
+import { classifyDivergence } from './reconcile.js';
 
 /**
  * app.vaultのcreate/modify/delete/renameイベントを購読し、ローカル変更を
@@ -23,8 +26,11 @@ export class UploadManager {
   private onCreateOrModify(file: TAbstractFile): void {
     if (!(file instanceof TFile)) return;
     if (this.plugin.isSelfWrite(file.path)) return;
+    // 失敗したアップロードは再試行されない。ローカルだけが進んだ状態が残るが、
+    // 次回起動時のbootstrapが共通祖先との突き合わせでアップロードとして拾い直す
+    // （reconcile.ts）。恒久的なリトライ機構は別Issueで扱う。
     void this.upload(file).catch((error) => {
-      console.error('[synclare] upload failed', file.path, error);
+      console.error('[synclare] upload failed (will retry on next startup sync)', file.path, error);
     });
   }
 
@@ -62,7 +68,7 @@ export class UploadManager {
         await this.plugin.savePluginData();
       } catch (error) {
         if (error instanceof VersionConflictError) {
-          await this.resolveConflict(api, file, content);
+          await this.resolveConflict(api, file, content, error.conflict, existing?.contentHash);
           return;
         }
         throw error;
@@ -121,11 +127,81 @@ export class UploadManager {
     });
   }
 
+  /**
+   * PUTが409（サーバー側のバージョンが進んでいる）で弾かれた場合の解決。
+   * バージョンがずれている＝コンフリクトとは限らないため、ローカル内容・サーバー内容・
+   * 最終同期時の内容（共通祖先）の3者で分類してから処理を振り分ける（reconcile.ts）。
+   * 双方が変化している場合だけconflict-copyを作る（TAK-20）。
+   */
   private async resolveConflict(
     api: ApiClient,
     file: TFile,
     localContent: ArrayBuffer,
+    conflict: VersionConflictResponse,
+    baseHash: string | undefined,
+    options: { allowRetry?: boolean } = { allowRetry: true },
   ): Promise<void> {
+    const localHash = await sha256Hex(localContent);
+    const divergence = classifyDivergence({
+      localHash,
+      serverHash: conflict.currentContentHash,
+      baseHash,
+    });
+
+    if (divergence === 'in-sync') {
+      // 内容はサーバーと同一で、versionIdだけがずれている。ローカルインデックスを
+      // サーバーの現行バージョンに追随させるだけでよい。
+      const server = await api.getFile(file.path);
+      this.plugin.localIndex.set(file.path, {
+        fileId: server.fileId,
+        versionId: server.versionId,
+        contentHash: server.contentHash,
+      });
+      await this.plugin.savePluginData();
+      return;
+    }
+
+    if (divergence === 'server-changed') {
+      // ローカルは最終同期時から変化しておらず（内容を変えないmodifyイベント等で
+      // アップロードが走ったケース）、サーバー側だけが進んでいる。単なるダウンロード。
+      const server = await api.getFile(file.path);
+      await this.plugin.writeServerContent(file.path, server.content, {
+        fileId: server.fileId,
+        versionId: server.versionId,
+        contentHash: server.contentHash,
+      });
+      return;
+    }
+
+    if (divergence === 'local-changed' && options.allowRetry) {
+      // 内容としてはローカルだけが進んでいるが、サーバーのversionIdが（同一内容の
+      // 再PUT等で）進んでいる。expectedVersionIdを現行に差し替えて一度だけ再試行する。
+      try {
+        const result = await api.putFile(file.path, localContent, conflict.currentVersionId);
+        this.plugin.localIndex.set(file.path, {
+          fileId: result.fileId,
+          versionId: result.versionId,
+          contentHash: result.contentHash,
+        });
+        await this.plugin.savePluginData();
+        return;
+      } catch (error) {
+        if (!(error instanceof VersionConflictError)) throw error;
+        // 再試行中にもサーバーが動いた場合は、新しい状態で再分類する（無限リトライは避ける）。
+        await this.resolveConflict(api, file, localContent, error.conflict, baseHash, {
+          allowRetry: false,
+        });
+        return;
+      }
+    }
+
+    logConflictCopy({
+      path: file.path,
+      route: 'upload-409',
+      localHash,
+      serverHash: conflict.currentContentHash,
+      baseHash,
+    });
     await createConflictCopy(
       this.plugin.app.vault,
       file.path,

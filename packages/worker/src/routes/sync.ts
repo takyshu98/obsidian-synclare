@@ -61,6 +61,9 @@ export const bootstrapBatchHandler: RouteHandler = async (request, env) => {
       continue;
     }
     const version = versionById.get(file.currentVersionId);
+    // hash不一致はここでは「分岐している可能性がある」候補までしか判定しない。
+    // どちら側が変化したのか（=conflict-copyを作るべきか）は、最終同期時のhashを
+    // 持つクライアント側が3者で突き合わせて決める（SPEC.md 3.3節・3.8節）。
     if (version && version.contentHash !== entry.contentHash) {
       conflicts.push({
         path: entry.path,

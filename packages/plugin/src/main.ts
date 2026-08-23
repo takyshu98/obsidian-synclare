@@ -5,9 +5,10 @@ import { sha256Hex } from './hash.js';
 import { LocalIndex, type LocalIndexData, type LocalIndexEntry } from './local-index.js';
 import { DEFAULT_SETTINGS, SynclareSettingTab, type SynclareSettings } from './settings.js';
 import { runBootstrap } from './sync/bootstrap.js';
-import { createConflictCopy } from './sync/conflict.js';
+import { createConflictCopy, logConflictCopy } from './sync/conflict.js';
 import { runFullScan } from './sync/full-scan.js';
 import { PathLock } from './sync/path-lock.js';
+import { classifyDivergence } from './sync/reconcile.js';
 import { UploadManager } from './sync/upload.js';
 import { parentFolderPath } from './sync/vault-paths.js';
 import { WebSocketClient } from './sync/websocket-client.js';
@@ -166,9 +167,9 @@ export default class SynclarePlugin extends Plugin {
    * サーバー側の内容をローカルVaultへ反映する（WebSocket受信・フルスキャン・
    * コンフリクト解決からの復元など、サーバー起点の書き込みで共通して使う）。
    *
-   * ローカルに同名ファイルが存在し、かつその内容がlocalIndexに記録された
-   * 最後の同期状態と一致しない（=まだアップロードされていないローカルの変更が
-   * ある）場合は、上書きせずconflict-copyへ退避してからサーバー内容を反映する。
+   * ローカルに同名ファイルが存在する場合は、ローカル内容・サーバー内容・localIndexに
+   * 記録された最終同期時の内容（共通祖先）の3者を突き合わせ（reconcile.ts）、双方が
+   * 変化している場合だけconflict-copyへ退避してからサーバー内容を反映する。
    * options.allowOverwriteDirtyは、呼び出し元が既にconflict-copyを作成済みで
    * このチェックが不要な場合（upload.ts/bootstrap.tsのコンフリクト解決）に使う。
    */
@@ -187,8 +188,30 @@ export default class SynclarePlugin extends Plugin {
     if (existing instanceof TFile && !options.allowOverwriteDirty) {
       const localContent = await this.app.vault.readBinary(existing);
       const localHash = await sha256Hex(localContent);
-      const indexEntry = this.localIndex.get(path);
-      if (!indexEntry || indexEntry.contentHash !== localHash) {
+      const baseHash = this.localIndex.get(path)?.contentHash;
+      const divergence = classifyDivergence({
+        localHash,
+        serverHash: meta.contentHash,
+        baseHash,
+      });
+
+      if (divergence === 'in-sync') {
+        // 内容は既にサーバーと同一。書き戻しても中身は変わらず、無駄なvault
+        // modifyイベント（=再アップロード）を誘発するだけなのでインデックスのみ更新する。
+        this.localIndex.set(path, meta);
+        await this.savePluginData();
+        return;
+      }
+
+      // server-changedはローカルに未同期の変更が無いため、そのまま上書きしてよい。
+      if (divergence !== 'server-changed') {
+        logConflictCopy({
+          path,
+          route: 'server-write',
+          localHash,
+          serverHash: meta.contentHash,
+          baseHash,
+        });
         await createConflictCopy(this.app.vault, path, localContent, this.settings.deviceName);
         this.notifyConflict(path);
       }

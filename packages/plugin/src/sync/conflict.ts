@@ -41,6 +41,24 @@ export function buildConflictCopyPath(
   return `${base} (conflicted copy, ${safeDeviceName}, ${formatTimestamp(date)}${suffixPart})${ext}`;
 }
 
+/** conflict-copyを作った経路。ログから発生元を切り分けるために使う。 */
+export type ConflictRoute = 'bootstrap' | 'server-write' | 'upload-409';
+
+/**
+ * conflict-copyを作る直前に判断根拠を残す。「本体とほぼ同じ内容のconflict-copyが
+ * できる」といった誤検知を実機で切り分けるには、3者のhashが揃っている必要がある
+ * （TAK-20）。
+ */
+export function logConflictCopy(params: {
+  path: string;
+  route: ConflictRoute;
+  localHash: string;
+  serverHash: string;
+  baseHash: string | undefined;
+}): void {
+  console.warn('[synclare] creating conflict copy', params);
+}
+
 /**
  * ローカルの変更内容をconflict-copyファイルとしてVaultに書き出す。
  * 同一path・同一秒内で複数回コンフリクトが起きると生成pathが衝突しうるため、

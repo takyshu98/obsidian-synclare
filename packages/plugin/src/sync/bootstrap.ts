@@ -1,10 +1,11 @@
-import type { BootstrapConflict, BootstrapDownloadEntry } from '@synclare/shared';
+import type { BootstrapConflict } from '@synclare/shared';
 import type { TFile } from 'obsidian';
 import { type ApiClient, VersionConflictError } from '../api-client.js';
 import { sha256Hex } from '../hash.js';
 import type SynclarePlugin from '../main.js';
 import { runWithConcurrencyLimit } from './concurrency.js';
-import { createConflictCopy } from './conflict.js';
+import { createConflictCopy, logConflictCopy } from './conflict.js';
+import { classifyDivergence } from './reconcile.js';
 
 const BATCH_SIZE = 100;
 const CONCURRENCY = 4;
@@ -39,47 +40,109 @@ async function propagateLocalDeletions(
   await plugin.savePluginData();
 }
 
-async function uploadLocalOnly(plugin: SynclarePlugin, api: ApiClient, file: TFile): Promise<void> {
-  const content = await plugin.app.vault.readBinary(file);
-  const result = await api.putFile(file.path, content, null);
-  plugin.localIndex.set(file.path, {
+/**
+ * ローカルの内容をサーバーへアップロードする。expectedVersionIdには、サーバーに
+ * 既存のアクティブなファイルがある場合はその現行versionIdを渡す必要がある
+ * （nullを渡すと楽観的並行性制御に弾かれて409になる。worker側 db.ts のUPSERT条件参照）。
+ */
+async function uploadLocalContent(
+  plugin: SynclarePlugin,
+  api: ApiClient,
+  path: string,
+  content: ArrayBuffer,
+  expectedVersionId: string | null,
+): Promise<void> {
+  const result = await api.putFile(path, content, expectedVersionId);
+  plugin.localIndex.set(path, {
     fileId: result.fileId,
     versionId: result.versionId,
     contentHash: result.contentHash,
   });
 }
 
-async function resolveBootstrapConflict(
+async function downloadServerVersion(
   plugin: SynclarePlugin,
   api: ApiClient,
-  file: TFile,
+  path: string,
 ): Promise<void> {
-  const localContent = await plugin.app.vault.readBinary(file);
-  await createConflictCopy(plugin.app.vault, file.path, localContent, plugin.settings.deviceName);
+  const server = await api.getFile(path);
+  await plugin.writeServerContent(path, server.content, {
+    fileId: server.fileId,
+    versionId: server.versionId,
+    contentHash: server.contentHash,
+  });
+}
 
-  const server = await api.getFile(file.path);
+async function createConflictCopyAndOverwrite(
+  plugin: SynclarePlugin,
+  api: ApiClient,
+  path: string,
+  localContent: ArrayBuffer,
+): Promise<void> {
+  await createConflictCopy(plugin.app.vault, path, localContent, plugin.settings.deviceName);
+
+  const server = await api.getFile(path);
   // ローカルの変更は直前にconflict-copyへ退避済みのため、ここでの二重チェックは不要。
   await plugin.writeServerContent(
-    file.path,
+    path,
     server.content,
     { fileId: server.fileId, versionId: server.versionId, contentHash: server.contentHash },
     { allowOverwriteDirty: true },
   );
 
-  plugin.notifyConflict(file.path);
+  plugin.notifyConflict(path);
 }
 
-async function downloadServerOnly(
+/**
+ * サーバー側でhashが不一致だったファイルの解決。3.8節はhash不一致を一律コンフリクト
+ * として扱うと読めるが、それでは「アップロードが完了しないままObsidianを終了した」
+ * ようなローカルのみの変更まで競合扱いになり、サーバーの古い内容で上書きされてしまう
+ * （TAK-20）。localIndexが持つ最終同期時のhashを共通祖先として3者で分類し、
+ * 双方が変化している場合だけconflict-copyを作る。
+ */
+async function reconcileBootstrapConflict(
   plugin: SynclarePlugin,
   api: ApiClient,
-  entry: BootstrapDownloadEntry,
+  file: TFile,
+  conflict: BootstrapConflict,
 ): Promise<void> {
-  const server = await api.getFile(entry.path);
-  await plugin.writeServerContent(entry.path, server.content, {
-    fileId: server.fileId,
-    versionId: server.versionId,
-    contentHash: server.contentHash,
+  // 突き合わせのhash送信からpathLock取得までの間に、WebSocket受信などで同じpathが
+  // 書き換わっている可能性があるため、送信時のhashを再利用せずここで読み直す。
+  const localContent = await plugin.app.vault.readBinary(file);
+  const localHash = await sha256Hex(localContent);
+  const baseHash = plugin.localIndex.get(file.path)?.contentHash;
+  const divergence = classifyDivergence({
+    localHash,
+    serverHash: conflict.serverContentHash,
+    baseHash,
   });
+
+  if (divergence === 'in-sync' || divergence === 'server-changed') {
+    // in-sync（上記の理由でローカルが既にサーバーと同じ内容になっていた場合）も
+    // ここに寄せる。writeServerContent側の3者判定が内容一致を検出し、
+    // 書き込みを行わずローカルインデックスの更新だけで済ませる。
+    await downloadServerVersion(plugin, api, file.path);
+    return;
+  }
+
+  if (divergence === 'local-changed') {
+    try {
+      await uploadLocalContent(plugin, api, file.path, localContent, conflict.serverVersionId);
+      return;
+    } catch (error) {
+      if (!(error instanceof VersionConflictError)) throw error;
+      // 突き合わせ後にサーバー側が動いた場合は、ローカル変更を退避してから取り込む。
+    }
+  }
+
+  logConflictCopy({
+    path: file.path,
+    route: 'bootstrap',
+    localHash,
+    serverHash: conflict.serverContentHash,
+    baseHash,
+  });
+  await createConflictCopyAndOverwrite(plugin, api, file.path, localContent);
 }
 
 /**
@@ -134,17 +197,22 @@ export async function runBootstrap(plugin: SynclarePlugin): Promise<void> {
   await runWithConcurrencyLimit(localOnly, CONCURRENCY, async (path) => {
     const file = fileByPath.get(path);
     if (!file) return;
-    await plugin.pathLock.run(path, () => uploadLocalOnly(plugin, api, file));
+    // サーバーに存在しない（または削除済みの）ファイルなので、バージョン指定なしで新規作成する。
+    await plugin.pathLock.run(path, async () => {
+      await uploadLocalContent(plugin, api, path, await plugin.app.vault.readBinary(file), null);
+    });
   });
 
   await runWithConcurrencyLimit(conflicts, CONCURRENCY, async (conflict) => {
     const file = fileByPath.get(conflict.path);
     if (!file) return;
-    await plugin.pathLock.run(conflict.path, () => resolveBootstrapConflict(plugin, api, file));
+    await plugin.pathLock.run(conflict.path, () =>
+      reconcileBootstrapConflict(plugin, api, file, conflict),
+    );
   });
 
   await runWithConcurrencyLimit(toDownload, CONCURRENCY, async (entry) => {
-    await plugin.pathLock.run(entry.path, () => downloadServerOnly(plugin, api, entry));
+    await plugin.pathLock.run(entry.path, () => downloadServerVersion(plugin, api, entry.path));
   });
 
   plugin.lastSyncedAt = serverTime;

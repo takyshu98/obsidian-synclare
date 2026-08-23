@@ -118,6 +118,12 @@ export interface BootstrapBatchRequest {
   entries: BootstrapEntry[];
 }
 
+/**
+ * 同一パスでcontent_hashが不一致だったファイル。これ自体はまだ「分岐している可能性が
+ * ある」候補にすぎない。conflict-copyを作るかどうかは、最終同期時のhashを持つ
+ * クライアント側が3者で突き合わせて決める（SPEC.md 3.3節・3.8節）。そのために
+ * サーバー側の現行hash・versionIdも返す。
+ */
 export interface BootstrapConflict {
   path: string;
   localContentHash: string;
@@ -135,7 +141,7 @@ export interface BootstrapMatchedEntry {
 export interface BootstrapBatchResponse {
   /** サーバーに存在しない = クライアントがアップロードすべきパス */
   localOnly: string[];
-  /** 同一パスでcontent_hashが不一致 */
+  /** 同一パスでcontent_hashが不一致（クライアント側で3者突き合わせにかける候補） */
   conflicts: BootstrapConflict[];
   /**
    * hashが一致した（=同期済み）ファイル。クライアントはこの情報でローカル
