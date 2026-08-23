@@ -195,16 +195,21 @@ export default class SynclarePlugin extends Plugin {
         baseHash,
       });
 
-      if (divergence === 'in-sync') {
-        // 内容は既にサーバーと同一。書き戻しても中身は変わらず、無駄なvault
-        // modifyイベント（=再アップロード）を誘発するだけなのでインデックスのみ更新する。
+      if (divergence === 'in-sync' || divergence === 'local-changed') {
+        // in-sync: 内容は既にサーバーと同一。書き戻しても中身は変わらず、無駄なvault
+        // modifyイベント（=再アップロード）を誘発するだけ。
+        // local-changed: サーバーの内容は共通祖先のままで（versionIdだけが進んでいる）
+        // 新しい情報を持たない。一方ローカルには未アップロードの変更があるため、
+        // 上書きするとそれを失う。
+        // どちらも書き込みは行わず、次回のアップロードが最新のexpectedVersionIdを
+        // 使えるようローカルインデックスだけ追随させる。
         this.localIndex.set(path, meta);
         await this.savePluginData();
         return;
       }
 
       // server-changedはローカルに未同期の変更が無いため、そのまま上書きしてよい。
-      if (divergence !== 'server-changed') {
+      if (divergence === 'conflict') {
         logConflictCopy({
           path,
           route: 'server-write',

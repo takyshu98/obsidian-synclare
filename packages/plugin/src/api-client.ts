@@ -35,6 +35,20 @@ function encodePath(path: string): string {
   return path.split('/').map(encodeURIComponent).join('/');
 }
 
+/**
+ * 409レスポンスをバージョン競合とそれ以外のエラーに切り分ける。Workerは楽観的並行性
+ * 制御に負けた場合以外にも409を返す（PUT: expectedVersionId付きでサーバーに行が無い、
+ * PATCH: 宛先pathが既に存在する）。それらは`{error: string}`でありcurrentContentHashを
+ * 持たないため、VersionConflictErrorとして扱うと未定義のhashで突き合わせを行ってしまう。
+ */
+function throwFor409(body: unknown, label: string): never {
+  const parsed = body as Partial<VersionConflictResponse> | null;
+  if (parsed?.error === 'version_conflict') {
+    throw new VersionConflictError(parsed as VersionConflictResponse);
+  }
+  throw new Error(`${label} failed with 409: ${parsed?.error ?? 'unknown reason'}`);
+}
+
 function getHeader(headers: Record<string, string>, name: string): string | undefined {
   const lower = name.toLowerCase();
   for (const key of Object.keys(headers)) {
@@ -95,7 +109,7 @@ export class ApiClient {
       throw: false,
     });
     if (response.status === 409) {
-      throw new VersionConflictError(response.json as VersionConflictResponse);
+      throwFor409(response.json, `PUT /files/${path}`);
     }
     if (response.status >= 400) {
       throw new Error(`PUT /files/${path} failed: ${response.status}`);
@@ -135,7 +149,7 @@ export class ApiClient {
       throw: false,
     });
     if (response.status === 409) {
-      throw new VersionConflictError(response.json as VersionConflictResponse);
+      throwFor409(response.json, `DELETE /files/${path}`);
     }
     if (response.status >= 400) {
       throw new Error(`DELETE /files/${path} failed: ${response.status}`);
@@ -160,11 +174,7 @@ export class ApiClient {
       throw: false,
     });
     if (response.status === 409) {
-      const body = response.json as VersionConflictResponse | { error: string };
-      if (body.error === 'version_conflict') {
-        throw new VersionConflictError(body as VersionConflictResponse);
-      }
-      throw new Error(`PATCH /files/${path} failed: destination path already exists`);
+      throwFor409(response.json, `PATCH /files/${path}`);
     }
     if (response.status >= 400) {
       throw new Error(`PATCH /files/${path} failed: ${response.status}`);

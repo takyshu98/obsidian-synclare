@@ -173,26 +173,37 @@ export class UploadManager {
       return;
     }
 
-    if (divergence === 'local-changed' && options.allowRetry) {
-      // 内容としてはローカルだけが進んでいるが、サーバーのversionIdが（同一内容の
-      // 再PUT等で）進んでいる。expectedVersionIdを現行に差し替えて一度だけ再試行する。
-      try {
-        const result = await api.putFile(file.path, localContent, conflict.currentVersionId);
-        this.plugin.localIndex.set(file.path, {
-          fileId: result.fileId,
-          versionId: result.versionId,
-          contentHash: result.contentHash,
-        });
-        await this.plugin.savePluginData();
-        return;
-      } catch (error) {
-        if (!(error instanceof VersionConflictError)) throw error;
-        // 再試行中にもサーバーが動いた場合は、新しい状態で再分類する（無限リトライは避ける）。
-        await this.resolveConflict(api, file, localContent, error.conflict, baseHash, {
-          allowRetry: false,
-        });
-        return;
+    if (divergence === 'local-changed') {
+      if (options.allowRetry) {
+        // 内容としてはローカルだけが進んでいるが、サーバーのversionIdが（同一内容の
+        // 再PUT等で）進んでいる。expectedVersionIdを現行に差し替えて一度だけ再試行する。
+        try {
+          const result = await api.putFile(file.path, localContent, conflict.currentVersionId);
+          this.plugin.localIndex.set(file.path, {
+            fileId: result.fileId,
+            versionId: result.versionId,
+            contentHash: result.contentHash,
+          });
+          await this.plugin.savePluginData();
+          return;
+        } catch (error) {
+          if (!(error instanceof VersionConflictError)) throw error;
+          // 再試行中にもサーバーが動いた場合は、新しい状態で再分類する（無限リトライは避ける）。
+          await this.resolveConflict(api, file, localContent, error.conflict, baseHash, {
+            allowRetry: false,
+          });
+          return;
+        }
       }
+
+      // 再試行しても勝てなかったが、サーバーの内容は依然として共通祖先のままで
+      // 新しい情報を持たない。ローカルの編集を巻き戻してまでconflict-copyを作る
+      // 理由がないため、ここでは諦めて次回起動時の突き合わせ（bootstrap）に委ねる。
+      console.warn(
+        '[synclare] upload lost the version race repeatedly; deferring to next startup sync',
+        file.path,
+      );
+      return;
     }
 
     logConflictCopy({

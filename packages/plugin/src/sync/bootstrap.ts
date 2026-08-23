@@ -104,30 +104,41 @@ async function reconcileBootstrapConflict(
   plugin: SynclarePlugin,
   api: ApiClient,
   file: TFile,
-  conflict: BootstrapConflict,
+  server: { contentHash: string; versionId: string },
 ): Promise<void> {
   // 突き合わせのhash送信からpathLock取得までの間に、WebSocket受信などで同じpathが
   // 書き換わっている可能性があるため、送信時のhashを再利用せずここで読み直す。
   const localContent = await plugin.app.vault.readBinary(file);
   const localHash = await sha256Hex(localContent);
-  const baseHash = plugin.localIndex.get(file.path)?.contentHash;
+  const existing = plugin.localIndex.get(file.path);
   const divergence = classifyDivergence({
     localHash,
-    serverHash: conflict.serverContentHash,
-    baseHash,
+    serverHash: server.contentHash,
+    baseHash: existing?.contentHash,
   });
 
+  if (divergence === 'in-sync') {
+    // 上記の理由でローカルが既にサーバーと同じ内容になっていた場合。本体を取り直しても
+    // 内容は変わらないため、fileIdが分かっていればインデックスの追随だけで済ませる。
+    if (existing) {
+      plugin.localIndex.set(file.path, {
+        fileId: existing.fileId,
+        versionId: server.versionId,
+        contentHash: server.contentHash,
+      });
+      return;
+    }
+    // fileIdが不明な場合だけ、それを得るためにダウンロードする。
+  }
+
   if (divergence === 'in-sync' || divergence === 'server-changed') {
-    // in-sync（上記の理由でローカルが既にサーバーと同じ内容になっていた場合）も
-    // ここに寄せる。writeServerContent側の3者判定が内容一致を検出し、
-    // 書き込みを行わずローカルインデックスの更新だけで済ませる。
     await downloadServerVersion(plugin, api, file.path);
     return;
   }
 
   if (divergence === 'local-changed') {
     try {
-      await uploadLocalContent(plugin, api, file.path, localContent, conflict.serverVersionId);
+      await uploadLocalContent(plugin, api, file.path, localContent, server.versionId);
       return;
     } catch (error) {
       if (!(error instanceof VersionConflictError)) throw error;
@@ -139,8 +150,8 @@ async function reconcileBootstrapConflict(
     path: file.path,
     route: 'bootstrap',
     localHash,
-    serverHash: conflict.serverContentHash,
-    baseHash,
+    serverHash: server.contentHash,
+    baseHash: existing?.contentHash,
   });
   await createConflictCopyAndOverwrite(plugin, api, file.path, localContent);
 }
@@ -199,7 +210,19 @@ export async function runBootstrap(plugin: SynclarePlugin): Promise<void> {
     if (!file) return;
     // サーバーに存在しない（または削除済みの）ファイルなので、バージョン指定なしで新規作成する。
     await plugin.pathLock.run(path, async () => {
-      await uploadLocalContent(plugin, api, path, await plugin.app.vault.readBinary(file), null);
+      const content = await plugin.app.vault.readBinary(file);
+      try {
+        await uploadLocalContent(plugin, api, path, content, null);
+      } catch (error) {
+        if (!(error instanceof VersionConflictError)) throw error;
+        // 突き合わせバッチの送信後に、別端末が同じpathを作成した場合。ここで例外を
+        // 投げると後続のconflicts・toDownload・lastSyncedAtの保存まで丸ごと
+        // スキップされてしまうため、このpathだけ3者突き合わせに回して解決する。
+        await reconcileBootstrapConflict(plugin, api, file, {
+          contentHash: error.conflict.currentContentHash,
+          versionId: error.conflict.currentVersionId,
+        });
+      }
     });
   });
 
@@ -207,7 +230,10 @@ export async function runBootstrap(plugin: SynclarePlugin): Promise<void> {
     const file = fileByPath.get(conflict.path);
     if (!file) return;
     await plugin.pathLock.run(conflict.path, () =>
-      reconcileBootstrapConflict(plugin, api, file, conflict),
+      reconcileBootstrapConflict(plugin, api, file, {
+        contentHash: conflict.serverContentHash,
+        versionId: conflict.serverVersionId,
+      }),
     );
   });
 
