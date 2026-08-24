@@ -70,7 +70,7 @@ export function classifyDivergence(params: {
   **`expectedVersionId` に `conflict.serverVersionId` を渡すこと。** 既存の `uploadLocalOnly()` は `null` 固定であり、`putFileVersionIfVersionMatches()`（`packages/worker/src/db.ts:216-233`）のUPSERT条件上、既存のアクティブなファイルに対して `null` を渡すと409になる。ここは `uploadLocalOnly()` を再利用せず、`expectedVersionId` を受け取れる形に一般化する。
   さらに409が返った場合（突き合わせ後にサーバーが動いた）は、真の競合として下記 `conflict` の処理にフォールバックする。
 - `server-changed` → 既存の `downloadServerOnly()` と同じ処理でサーバー内容を反映（`writeServerContent()` 側の判定も3-wayになるため二重に守られる）。
-- `in-sync` → 何もせず `localIndex` を `conflict.serverVersionId` / `serverContentHash` で更新するだけ。
+- `in-sync` → 何もせず `localIndex` を `conflict.serverVersionId` / `serverContentHash` で更新するだけ。`fileId` が `localIndex` に無い場合だけ、それを得るためにダウンロードする。
 - `conflict` → 現状の `resolveBootstrapConflict()`（競合コピー作成 → サーバー内容で上書き → `notifyConflict()`）。
 
 `localIndex` の `baseHash` はロック取得後に `plugin.localIndex.get(path)` から読む。ローカル内容のhashは `runBootstrap()` が既に計算済みの `hashes` Mapを渡して再計算を避ける。
@@ -81,7 +81,8 @@ export function classifyDivergence(params: {
 
 - `in-sync` → 競合コピー不要。**書き込み自体もスキップ**し `localIndex` の更新のみ行う（同一内容の書き戻しで余計なvault modifyイベントを発火させない）。
 - `server-changed` → 競合コピー不要。そのまま上書き（現状と同じ）。
-- `local-changed` / `conflict` → 競合コピーを作ってから上書き（現状と同じ）。
+- `local-changed` → 競合コピー不要。サーバー側は共通祖先のままで新しい情報を持たず、一方ローカルには未アップロードの変更があるため、**書き込みを行わず** `localIndex` の追随のみ行う（上書きするとローカルの編集が失われる）。
+- `conflict` → 競合コピーを作ってから上書き（現状と同じ）。
 
 `options.allowOverwriteDirty` の扱いは現状通り（呼び出し元が競合コピー作成済みの場合はチェックごとスキップ）。
 
@@ -91,7 +92,7 @@ export function classifyDivergence(params: {
 
 - `in-sync` → サーバーと内容が同一。競合コピー不要、`localIndex` を `currentVersionId` / `currentContentHash` で更新して終了。
 - `server-changed` → ローカルは前回同期から変わっていない（内容変化のないmodifyイベント等）。競合コピー不要、サーバー内容をダウンロードして反映。
-- `local-changed` → 内容としてはローカルだけが進んでいるがversionIdがずれている。`expectedVersionId` を `conflict.currentVersionId` に差し替えて**1回だけ**再PUTし、再度409なら `conflict` として扱う（無限リトライを避ける）。
+- `local-changed` → 内容としてはローカルだけが進んでいるがversionIdがずれている。`expectedVersionId` を `conflict.currentVersionId` に差し替えて**1回だけ**再PUTする。再度409になった場合もサーバー内容は共通祖先のままなので、競合コピーを作らず次回起動時の突き合わせに委ねる（無限リトライも巻き戻しも避ける）。
 - `conflict` → 現状の `resolveConflict()`。
 
 ### 5. 診断ログ
@@ -113,6 +114,7 @@ console.warn('[synclare] conflict copy', { path, route: 'bootstrap' | 'ws-write'
 | `packages/plugin/src/sync/bootstrap.ts` | conflicts処理を分類ベースに変更、`expectedVersionId` を渡せるアップロードへ一般化 |
 | `packages/plugin/src/main.ts` | `writeServerContent()` のdirty判定を3-way化、`in-sync` は書き込みスキップ |
 | `packages/plugin/src/sync/upload.ts` | 409処理を分類ベースに変更、再PUTのフォールバック |
+| `packages/plugin/src/api-client.ts` | 409を`version_conflict`かどうかで切り分け（`throwFor409()`）。Workerは楽観的並行性制御以外でも409を返すため |
 | `packages/plugin/test/reconcile.test.ts` | 新規。`classifyDivergence()` の全分岐 |
 | `SPEC.md` | 3.3節・3.8節に3-way判定を明記 |
 
