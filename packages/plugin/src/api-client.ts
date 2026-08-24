@@ -274,8 +274,12 @@ export class ApiClient {
   async testConnection(): Promise<void> {
     let response: Awaited<ReturnType<typeof requestUrl>>;
     try {
+      // sinceに現在時刻を渡し、返る差分を0件にする。疎通・認証・D1アクセスの確認には
+      // それで十分で、エポックを渡すとVault全件のメタデータを取得することになり、
+      // ファイル数に比例して重くなる（TAK-23でD1のバインド変数上限を踏んだ経路）。
+      const since = new Date().toISOString();
       response = await requestUrl({
-        url: this.url('/sync/changes?since=1970-01-01T00:00:00.000Z'),
+        url: this.url(`/sync/changes?since=${encodeURIComponent(since)}`),
         method: 'GET',
         headers: this.authHeaders(),
         throw: false,

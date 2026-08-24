@@ -235,3 +235,100 @@ describe('sync/changes API', () => {
     expect(emptyBody.files).toEqual([]);
   });
 });
+
+/**
+ * TAK-23: D1は1クエリあたりのバインド変数が100個までで、`IN (?, ?, ...)` を件数ぶん
+ * 組み立てていた箇所が上限を超えて `D1_ERROR: too many SQL variables` になっていた。
+ * ローカルのSQLiteは上限が緩く同じ例外を再現できないため、ここでは分割実行した結果が
+ * 欠落なく結合されることを検証する（上限そのものはchunk.test.tsで担保）。
+ */
+describe('D1のバインド変数上限を超える件数', () => {
+  const CHANGES_FILE_COUNT = 101;
+  /**
+   * bootstrapBatchSchemaが許す最大件数。getFilesByPaths()はvault_idでもう1つ
+   * バインド変数を使うため、この件数だと分割前は101変数となり本番で必ず失敗していた。
+   */
+  const MAX_BATCH_ENTRIES = 100;
+  const SERVER_SIDE_COUNT = 60;
+
+  it('returns every file from /sync/changes when the count exceeds the bound-parameter limit', async () => {
+    const { token } = await createTestVaultAndDevice('changes-many');
+    const paths = Array.from(
+      { length: CHANGES_FILE_COUNT },
+      (_, i) => `note-${String(i).padStart(3, '0')}.md`,
+    );
+
+    for (const path of paths) {
+      await callWorker(
+        new Request(`https://test.local/files/${path}`, {
+          method: 'PUT',
+          headers: deviceHeaders(token),
+          body: `content of ${path}`,
+        }),
+      );
+    }
+
+    const res = await callWorker(
+      new Request('https://test.local/sync/changes?since=1970-01-01T00:00:00.000Z', {
+        headers: deviceHeaders(token),
+      }),
+    );
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      files: Array<{ path: string; versionId: string | null; contentHash: string | null }>;
+    };
+    expect(body.files.map((f) => f.path).sort()).toEqual([...paths].sort());
+    // versionId/contentHashはgetFileVersionsByIds()の結果から埋めるため、
+    // チャンク分割で結合漏れがあるとnullが混ざる。
+    expect(body.files.every((f) => f.versionId !== null && f.contentHash !== null)).toBe(true);
+  });
+
+  it('classifies every entry in a full-size bootstrap batch', async () => {
+    const { token } = await createTestVaultAndDevice('bootstrap-many');
+    const paths = Array.from(
+      { length: MAX_BATCH_ENTRIES },
+      (_, i) => `batch-${String(i).padStart(3, '0')}.md`,
+    );
+
+    // 半数はサーバーにも存在させ、matched/localOnlyの両方が分割をまたぐようにする。
+    const serverHashes = new Map<string, string>();
+    for (const path of paths.slice(0, SERVER_SIDE_COUNT)) {
+      const putRes = await callWorker(
+        new Request(`https://test.local/files/${path}`, {
+          method: 'PUT',
+          headers: deviceHeaders(token),
+          body: `content of ${path}`,
+        }),
+      );
+      const { contentHash } = (await putRes.json()) as { contentHash: string };
+      serverHashes.set(path, contentHash);
+    }
+
+    const sessionId = await startSession(token);
+    const res = await callWorker(
+      new Request('https://test.local/sync/bootstrap/batch', {
+        method: 'POST',
+        headers: deviceHeaders(token, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          sessionId,
+          entries: paths.map((path) => ({
+            path,
+            contentHash: serverHashes.get(path) ?? 'local-only-hash',
+            size: 10,
+          })),
+        }),
+      }),
+    );
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      localOnly: string[];
+      conflicts: Array<{ path: string }>;
+      matched: Array<{ path: string }>;
+    };
+    expect(body.matched.map((m) => m.path).sort()).toEqual([...serverHashes.keys()].sort());
+    expect(body.localOnly.sort()).toEqual(paths.slice(SERVER_SIDE_COUNT).sort());
+    expect(body.conflicts).toEqual([]);
+  });
+});

@@ -1,4 +1,5 @@
 import type { DeviceRecord, FileRecord, FileVersionRecord, VaultRecord } from '@synclare/shared';
+import { D1_MAX_BOUND_PARAMS, chunk } from './chunk.js';
 
 function rowToVault(row: Record<string, unknown>): VaultRecord {
   return {
@@ -323,12 +324,17 @@ export async function getFilesByPaths(
   paths: string[],
 ): Promise<FileRecord[]> {
   if (paths.length === 0) return [];
-  const placeholders = paths.map(() => '?').join(',');
-  const { results } = await db
-    .prepare(`SELECT * FROM files WHERE vault_id = ? AND path IN (${placeholders})`)
-    .bind(vaultId, ...paths)
-    .all<Record<string, unknown>>();
-  return results.map(rowToFile);
+  const records: FileRecord[] = [];
+  // vault_idがバインド変数を1つ消費するため、1クエリあたりのpathは上限-1件まで。
+  for (const batch of chunk(paths, D1_MAX_BOUND_PARAMS - 1)) {
+    const placeholders = batch.map(() => '?').join(',');
+    const { results } = await db
+      .prepare(`SELECT * FROM files WHERE vault_id = ? AND path IN (${placeholders})`)
+      .bind(vaultId, ...batch)
+      .all<Record<string, unknown>>();
+    records.push(...results.map(rowToFile));
+  }
+  return records;
 }
 
 export async function getFileVersionsByIds(
@@ -336,12 +342,16 @@ export async function getFileVersionsByIds(
   versionIds: string[],
 ): Promise<FileVersionRecord[]> {
   if (versionIds.length === 0) return [];
-  const placeholders = versionIds.map(() => '?').join(',');
-  const { results } = await db
-    .prepare(`SELECT * FROM file_versions WHERE id IN (${placeholders})`)
-    .bind(...versionIds)
-    .all<Record<string, unknown>>();
-  return results.map(rowToFileVersion);
+  const records: FileVersionRecord[] = [];
+  for (const batch of chunk(versionIds, D1_MAX_BOUND_PARAMS)) {
+    const placeholders = batch.map(() => '?').join(',');
+    const { results } = await db
+      .prepare(`SELECT * FROM file_versions WHERE id IN (${placeholders})`)
+      .bind(...batch)
+      .all<Record<string, unknown>>();
+    records.push(...results.map(rowToFileVersion));
+  }
+  return records;
 }
 
 /** 3.8節ブートストラップフロー: バッチで送られてきたpathを「見た」ものとして記録する。 */
